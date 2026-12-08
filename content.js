@@ -196,6 +196,7 @@ interface aiFiltering {
   };
 
   const AI_PRESETS = {
+    zhipu: { baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash' },
     deepseek: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
     siliconflow: { baseUrl: 'https://api.siliconflow.cn/v1', model: 'Qwen/Qwen2.5-72B-Instruct' },
     kimi: { baseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k' },
@@ -387,14 +388,15 @@ interface aiFiltering {
     return false;
   }
 
-  // 模板变量渲染：{{ jobData.xxx }}
+  // 模板变量渲染：{{ jobData.xxx }}（自动截断超长 JD 节省 Token）
   function renderPromptMessages(promptList, jobData) {
     return (Array.isArray(promptList) ? promptList : []).map((m) => ({
       role: m.role || 'user',
       content: String(m.content || '').replace(/\{\{\s*jobData\.([a-zA-Z0-9_]+)\s*\}\}/g, (_, key) => {
         const val = jobData[key];
         if (Array.isArray(val)) return val.join(', ');
-        return val == null ? '' : String(val);
+        const str = val == null ? '' : String(val);
+        return key === 'jobDescription' ? str.slice(0, 1500) : str;
       })
     }));
   }
@@ -1984,7 +1986,7 @@ interface aiFiltering {
           <div class="yp-header-left">
             <span class="yp-logo-dot" id="yp-logo-dot"></span>
             <span class="yp-title">鱼泡AI求职助手</span>
-            <span class="yp-badge-ver">v2.1.1</span>
+            <span class="yp-badge-ver">v2.1.2</span>
           </div>
           <div class="yp-header-actions">
             <button class="yp-icon-btn" id="yp-collapse-btn" title="收起为悬浮球">—</button>
@@ -2156,6 +2158,7 @@ interface aiFiltering {
                 <label class="yp-label">模型预设</label>
                 <select class="yp-select" id="yp-ai-preset">
                   <option value="">选择服务商...</option>
+                  <option value="zhipu">智谱 GLM (免费 glm-4-flash)</option>
                   <option value="deepseek">DeepSeek</option>
                   <option value="siliconflow">硅基流动 SiliconFlow</option>
                   <option value="kimi">Kimi (Moonshot)</option>

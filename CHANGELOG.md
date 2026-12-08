@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.1.2 (2026-12-08)
+- AI 模型预设新增 **智谱 GLM（免费 `glm-4-flash`）**，一键填充 `https://open.bigmodel.cn/api/paas/v4` 与 `glm-4-flash`。
+- 自动对传入 AI 的超长岗位描述（`jobDescription`）做 1500 字截断，进一步降低 Token 消耗。
+
 ## v2.1.1 (2026-12-08)
 - 修复 AI 配置等文本输入框仅在失焦（`change`）时保存导致粘贴后直接刷新丢失的问题，改为 `input` 实时防抖保存 + `change` 立即保存。
 - 新增历史版本配置自动迁移兼容逻辑，升级扩展后自动保留旧版本已填的 API Key 与规则。
