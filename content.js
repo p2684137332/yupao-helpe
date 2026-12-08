@@ -11,9 +11,30 @@
     COMPANY_MAP: 'yp_company_applied_map',
     HR_MAP: 'yp_hr_applied_map',
     CACHE_MAP: 'yp_scan_cache_map',
+    FEISHU_QUEUE: 'yp_feishu_queue_v1',
+    FEISHU_SYNCED: 'yp_feishu_synced_v1',
     PENDING_CHAT: 'yp_pending_chat_task',
     PANEL_POS: 'yp_panel_pos_v1'
   };
+
+  const FEISHU_PERMISSIONS_JSON = JSON.stringify(
+    {
+      scopes: {
+        tenant: [
+          'bitable:app',
+          'base:table:create',
+          'base:table:read',
+          'base:record:create',
+          'base:record:retrieve',
+          'base:record:update',
+          'wiki:wiki:readonly'
+        ],
+        user: []
+      }
+    },
+    null,
+    2
+  );
 
   const DEFAULT_AI_FILTERING_PROMPT = [
     {
@@ -159,6 +180,18 @@ interface aiFiltering {
     aiGreeting: {
       enable: false,
       prompt: DEFAULT_AI_GREETING_PROMPT
+    },
+
+    // ===== 飞书多维表格同步配置（密钥仅存本机浏览器） =====
+    feishu: {
+      enable: false,
+      appId: '',
+      appSecret: '',
+      appToken: '',
+      tableId: '',
+      tableName: '鱼泡AI求职记录',
+      onlyApplied: false,
+      batchSize: 5
     }
   };
 
@@ -195,6 +228,9 @@ interface aiFiltering {
     companyMap: {},
     hrMap: {},
     cacheMap: {},
+    feishuQueue: [],
+    feishuSyncedMap: {},
+    feishuSyncing: false,
     running: false,
     paused: false,
     stopRequested: false,
@@ -443,25 +479,167 @@ interface aiFiltering {
     if (typeof rawObj.aiModel === 'string') c.aiModel = rawObj.aiModel;
     if (typeof rawObj.homeCoord === 'string') c.homeCoord = rawObj.homeCoord;
     if (typeof rawObj.maxDistanceKm === 'number') c.maxDistanceKm = rawObj.maxDistanceKm;
+    if (rawObj.feishu && typeof rawObj.feishu === 'object') {
+      c.feishu = {
+        ...c.feishu,
+        enable: Boolean(rawObj.feishu.enable),
+        appId: typeof rawObj.feishu.appId === 'string' ? rawObj.feishu.appId : c.feishu.appId,
+        appSecret: typeof rawObj.feishu.appSecret === 'string' ? rawObj.feishu.appSecret : c.feishu.appSecret,
+        appToken: typeof rawObj.feishu.appToken === 'string' ? rawObj.feishu.appToken : c.feishu.appToken,
+        tableId: typeof rawObj.feishu.tableId === 'string' ? rawObj.feishu.tableId : c.feishu.tableId,
+        tableName: typeof rawObj.feishu.tableName === 'string' && rawObj.feishu.tableName ? rawObj.feishu.tableName : c.feishu.tableName,
+        onlyApplied: Boolean(rawObj.feishu.onlyApplied),
+        batchSize: Math.max(1, Math.min(50, Number(rawObj.feishu.batchSize) || 5))
+      };
+    }
   }
 
   // ==================== 存储读写 ====================
   function loadStorage() {
     return new Promise((resolve) => {
       chrome.storage.local.get(
-        [STORAGE_KEYS.CONFIG, STORAGE_KEYS.APPLIED, STORAGE_KEYS.COMPANY_MAP, STORAGE_KEYS.HR_MAP, STORAGE_KEYS.CACHE_MAP],
+        [
+          STORAGE_KEYS.CONFIG,
+          STORAGE_KEYS.APPLIED,
+          STORAGE_KEYS.COMPANY_MAP,
+          STORAGE_KEYS.HR_MAP,
+          STORAGE_KEYS.CACHE_MAP,
+          STORAGE_KEYS.FEISHU_QUEUE,
+          STORAGE_KEYS.FEISHU_SYNCED
+        ],
         (res) => {
           if (res[STORAGE_KEYS.CONFIG]) {
-            state.config = { ...structuredClone(DEFAULT_CONFIG), ...res[STORAGE_KEYS.CONFIG] };
+            const loaded = res[STORAGE_KEYS.CONFIG];
+            state.config = {
+              ...structuredClone(DEFAULT_CONFIG),
+              ...loaded,
+              feishu: { ...structuredClone(DEFAULT_CONFIG.feishu), ...(loaded.feishu || {}) }
+            };
           }
           state.appliedMap = res[STORAGE_KEYS.APPLIED] || {};
           state.companyMap = res[STORAGE_KEYS.COMPANY_MAP] || {};
           state.hrMap = res[STORAGE_KEYS.HR_MAP] || {};
           state.cacheMap = res[STORAGE_KEYS.CACHE_MAP] || {};
+          state.feishuQueue = Array.isArray(res[STORAGE_KEYS.FEISHU_QUEUE]) ? res[STORAGE_KEYS.FEISHU_QUEUE] : [];
+          state.feishuSyncedMap = res[STORAGE_KEYS.FEISHU_SYNCED] || {};
           resolve();
         }
       );
     });
+  }
+
+  function formatDateTimeNow() {
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  }
+
+  function updateFeishuQueueUI() {
+    if (!state.ui?.feishuSyncNowBtn) return;
+    state.ui.feishuSyncNowBtn.textContent = `立即同步 (${state.feishuQueue.length})`;
+  }
+
+  function saveFeishuState() {
+    chrome.storage.local.set({
+      [STORAGE_KEYS.FEISHU_QUEUE]: state.feishuQueue,
+      [STORAGE_KEYS.FEISHU_SYNCED]: state.feishuSyncedMap
+    });
+    updateFeishuQueueUI();
+  }
+
+  function enqueueFeishuRecord(detailInfo, meta = {}) {
+    const f = state.config.feishu;
+    if (!f?.enable) return;
+    const status = meta.resultStatus || '已投递';
+    if (f.onlyApplied && status !== '已投递') return;
+
+    const jobId = String(detailInfo.jobId || '').trim();
+    const dedupKey = `${jobId || detailInfo.jobName}::${status}`;
+    if (state.feishuSyncedMap[dedupKey]) return;
+    if (state.feishuQueue.some((it) => it._dedupKey === dedupKey)) return;
+
+    const expEdu = [detailInfo.experienceName, detailInfo.degreeName]
+      .filter((s) => s && s !== '未标明')
+      .join(' / ');
+    const hrInfo = [detailInfo.hrName, detailInfo.hrPosition].filter(Boolean).join(' · ');
+
+    state.feishuQueue.push({
+      _dedupKey: dedupKey,
+      jobId,
+      jobName: detailInfo.jobName || '',
+      companyName: detailInfo.companyName || '',
+      salary: detailInfo.salary || '',
+      address: detailInfo.address || '',
+      expEdu,
+      hrInfo,
+      resultStatus: status,
+      action: meta.action || '',
+      aiScore: typeof meta.aiScore === 'number' ? meta.aiScore : null,
+      reason: meta.reason || '',
+      aiGreeting: meta.aiGreeting || '',
+      time: formatDateTimeNow(),
+      url: jobId ? `https://www.yupao.com/zhaogong/${jobId}.html` : ''
+    });
+    saveFeishuState();
+
+    const batchSize = Math.max(1, Number(f.batchSize) || 5);
+    if (state.feishuQueue.length >= batchSize) {
+      flushFeishuQueue(`满${batchSize}条自动同步`);
+    }
+  }
+
+  async function flushFeishuQueue(triggerReason = '手动同步') {
+    const f = state.config.feishu;
+    if (!f?.enable || state.feishuSyncing || state.feishuQueue.length === 0) return;
+    if (!f.appId || !f.appSecret || !f.appToken || !f.tableId) {
+      addLog('warn', `飞书同步跳过（${triggerReason}）：请先在「飞书」页补全配置并创建模板表`);
+      return;
+    }
+
+    state.feishuSyncing = true;
+    const batch = state.feishuQueue.slice();
+    try {
+      const resp = await new Promise((resolve) => {
+        chrome.runtime.sendMessage(
+          {
+            type: 'FEISHU_SYNC_RECORDS',
+            appId: f.appId,
+            appSecret: f.appSecret,
+            appToken: f.appToken,
+            tableId: f.tableId,
+            records: batch
+          },
+          (r) => {
+            if (chrome.runtime.lastError) resolve({ ok: false, error: chrome.runtime.lastError.message });
+            else resolve(r || { ok: false, error: '后台无响应' });
+          }
+        );
+      });
+
+      if (!resp.ok) {
+        addLog('warn', `飞书同步失败（${triggerReason}，待传队列已保留）：${resp.error}`);
+        if (state.ui?.feishuStatus) {
+          state.ui.feishuStatus.style.color = '#dc2626';
+          state.ui.feishuStatus.textContent = `同步失败：${resp.error}`;
+        }
+        return;
+      }
+
+      const doneKeys = new Set(batch.map((b) => b._dedupKey));
+      const now = Date.now();
+      for (const key of doneKeys) state.feishuSyncedMap[key] = now;
+      state.feishuQueue = state.feishuQueue.filter((it) => !doneKeys.has(it._dedupKey));
+      saveFeishuState();
+
+      addLog('success', `飞书多维表格同步成功（${triggerReason}）：写入 ${resp.synced} 条`);
+      if (state.ui?.feishuStatus) {
+        state.ui.feishuStatus.style.color = '#059669';
+        state.ui.feishuStatus.textContent = `最近同步：${nowTimeStr()} 成功写入 ${resp.synced} 条`;
+      }
+    } finally {
+      state.feishuSyncing = false;
+      updateFeishuQueueUI();
+    }
   }
 
   function saveConfig() {
@@ -1284,6 +1462,7 @@ interface aiFiltering {
           state.stats.skipped++;
           setCardBadge(cardEl, 'skip', hardCheck.reason.slice(0, 12));
           addLog('skip', `规则跳过 [${detailInfo.jobName} | ${detailInfo.salary} | ${detailInfo.companyName}] -> ${hardCheck.reason}`);
+          enqueueFeishuRecord(detailInfo, { resultStatus: '规则跳过', reason: hardCheck.reason });
           if (hardCheck.cacheable && state.config.useCache?.value && !state.config.dryRun) {
             recordCache(detailInfo.jobId, hardCheck.reason);
           }
@@ -1294,6 +1473,8 @@ interface aiFiltering {
 
         // 第二关：加减分制 AI 筛选（aiFiltering）
         let aiScoreTag = '';
+        let aiTotalScore = null;
+        let aiSummaryReason = '';
         if (state.config.aiFiltering?.enable) {
           setCardBadge(cardEl, 'working', 'AI评委打分...');
           const aiRes = await callAIFilter(detailInfo);
@@ -1307,6 +1488,8 @@ interface aiFiltering {
           const threshold = Number(state.config.aiFiltering.score) ?? 10;
           const posDesc = aiRes.positive.map((p) => `+${p.score}${p.reason}`).join('；');
           const negDesc = aiRes.negative.map((n) => `-${n.score}${n.reason}`).join('；');
+          aiTotalScore = aiRes.totalScore;
+          aiSummaryReason = `加分:[${posDesc || '无'}] 扣分:[${negDesc || '无'}]`;
           aiScoreTag = `AI:${aiRes.totalScore >= 0 ? '+' : ''}${aiRes.totalScore}分`;
 
           if (aiRes.totalScore < threshold) {
@@ -1314,8 +1497,13 @@ interface aiFiltering {
             setCardBadge(cardEl, 'skip', `${aiScoreTag}淘汰`);
             addLog(
               'skip',
-              `AI淘汰 [${detailInfo.jobName} | ${detailInfo.salary} | ${detailInfo.companyName}] -> 总分 ${aiRes.totalScore}(<${threshold}) | 加分:[${posDesc || '无'}] | 扣分:[${negDesc || '无'}]`
+              `AI淘汰 [${detailInfo.jobName} | ${detailInfo.salary} | ${detailInfo.companyName}] -> 总分 ${aiRes.totalScore}(<${threshold}) | ${aiSummaryReason}`
             );
+            enqueueFeishuRecord(detailInfo, {
+              resultStatus: 'AI淘汰',
+              aiScore: aiTotalScore,
+              reason: `总分${aiTotalScore}(<${threshold}) ${aiSummaryReason}`
+            });
             if (state.config.useCache?.value && !state.config.dryRun) {
               recordCache(detailInfo.jobId, `${aiScoreTag}淘汰`);
             }
@@ -1325,7 +1513,7 @@ interface aiFiltering {
           }
           addLog(
             'info',
-            `AI通过 [${detailInfo.jobName}] -> 总分 ${aiRes.totalScore}(≥${threshold}) | 加分:[${posDesc || '无'}] | 扣分:[${negDesc || '无'}]`
+            `AI通过 [${detailInfo.jobName}] -> 总分 ${aiRes.totalScore}(≥${threshold}) | ${aiSummaryReason}`
           );
         }
 
@@ -1358,6 +1546,7 @@ interface aiFiltering {
           state.stats.skipped++;
           setCardBadge(cardEl, 'skip', res.reason.slice(0, 12));
           addLog('skip', `跳过 [${detailInfo.jobName}] -> ${res.reason}`);
+          enqueueFeishuRecord(detailInfo, { resultStatus: '规则跳过', aiScore: aiTotalScore, reason: res.reason });
         } else if (res.status === 'dryrun') {
           state.stats.applied++;
           setCardBadge(cardEl, 'dryrun', aiScoreTag ? `试跑 ${aiScoreTag}` : '试跑命中');
@@ -1365,6 +1554,13 @@ interface aiFiltering {
             'success',
             `[试跑命中] ${detailInfo.jobName} | ${detailInfo.salary} | ${detailInfo.companyName}${distTag} ${aiScoreTag}`
           );
+          enqueueFeishuRecord(detailInfo, {
+            resultStatus: '试跑命中',
+            action: '试跑预览',
+            aiScore: aiTotalScore,
+            reason: aiSummaryReason || '规则匹配通过',
+            aiGreeting: aiGreetingText
+          });
         } else if (res.status === 'applied') {
           state.stats.applied++;
           setCardBadge(cardEl, 'done', aiScoreTag ? `✓ ${aiScoreTag}` : `✓ ${res.action}`);
@@ -1373,10 +1569,22 @@ interface aiFiltering {
             'success',
             `投递成功 [${res.action}] ${detailInfo.jobName} | ${detailInfo.salary} | ${detailInfo.companyName}${distTag} ${aiScoreTag}`
           );
+          enqueueFeishuRecord(detailInfo, {
+            resultStatus: '已投递',
+            action: res.action,
+            aiScore: aiTotalScore,
+            reason: aiSummaryReason || '投递成功',
+            aiGreeting: aiGreetingText
+          });
         } else {
           state.stats.failed++;
           setCardBadge(cardEl, 'skip', '投递失败');
           addLog('error', `失败 [${detailInfo.jobName}] -> ${res.reason}`);
+          enqueueFeishuRecord(detailInfo, {
+            resultStatus: '投递失败',
+            aiScore: aiTotalScore,
+            reason: res.reason
+          });
         }
 
         updateStatsUI();
@@ -1408,6 +1616,7 @@ interface aiFiltering {
         'info',
         `任务结束 | 扫描:${state.stats.scanned} 投递/命中:${state.stats.applied} 跳过:${state.stats.skipped} 失败:${state.stats.failed}`
       );
+      await flushFeishuQueue('停止/结束自动同步');
     }
   }
 
@@ -1417,6 +1626,7 @@ interface aiFiltering {
     showAlert('warn', `检测到平台限制/验证（${reason}），已自动暂停！处理后点击“继续”。`);
     addLog('warn', `安全暂停：${reason}`);
     sendNotification('鱼泡AI求职助手 - 需要人工介入', `检测到 ${reason}，已自动暂停投递。`);
+    flushFeishuQueue('风控暂停自动同步');
   }
 
   function togglePause() {
@@ -1425,6 +1635,9 @@ interface aiFiltering {
     if (!state.paused) hideAlert();
     updateUIStatus();
     addLog('info', state.paused ? '已暂停任务' : '已恢复继续');
+    if (state.paused) {
+      flushFeishuQueue('暂停自动同步');
+    }
   }
 
   function stopAutomation() {
@@ -1621,6 +1834,16 @@ interface aiFiltering {
     u.aiFilterPromptSys.value = c.aiFiltering?.prompt?.find((p) => p.role === 'system')?.content || '';
     u.aiGreetingEnable.checked = Boolean(c.aiGreeting?.enable);
     u.aiGreetingPromptUser.value = c.aiGreeting?.prompt?.find((p) => p.role === 'user')?.content || '';
+
+    // 飞书多维表格设置
+    const f = c.feishu || DEFAULT_CONFIG.feishu;
+    u.feishuEnable.checked = Boolean(f.enable);
+    u.feishuAppId.value = f.appId || '';
+    u.feishuAppSecret.value = f.appSecret || '';
+    u.feishuAppToken.value = f.appToken || '';
+    u.feishuTableId.value = f.tableId || '';
+    u.feishuOnlyApplied.checked = Boolean(f.onlyApplied);
+    updateFeishuQueueUI();
   }
 
   function readConfigFromUI() {
@@ -1678,6 +1901,17 @@ interface aiFiltering {
     c.aiGreeting.enable = u.aiGreetingEnable.checked;
     const gUser = c.aiGreeting.prompt.find((p) => p.role === 'user');
     if (gUser && u.aiGreetingPromptUser.value.trim()) gUser.content = u.aiGreetingPromptUser.value;
+
+    // 飞书多维表格设置
+    c.feishu = {
+      ...(c.feishu || DEFAULT_CONFIG.feishu),
+      enable: u.feishuEnable.checked,
+      appId: u.feishuAppId.value.trim(),
+      appSecret: u.feishuAppSecret.value.trim(),
+      appToken: u.feishuAppToken.value.trim(),
+      tableId: u.feishuTableId.value.trim(),
+      onlyApplied: u.feishuOnlyApplied.checked
+    };
   }
 
   function makeDraggable(rootEl, handleEl) {
@@ -1728,7 +1962,7 @@ interface aiFiltering {
           <div class="yp-header-left">
             <span class="yp-logo-dot" id="yp-logo-dot"></span>
             <span class="yp-title">鱼泡AI求职助手</span>
-            <span class="yp-badge-ver">v2.0</span>
+            <span class="yp-badge-ver">v2.1</span>
           </div>
           <div class="yp-header-actions">
             <button class="yp-icon-btn" id="yp-collapse-btn" title="收起为悬浮球">—</button>
@@ -1761,10 +1995,11 @@ interface aiFiltering {
         </div>
 
         <div class="yp-tabs">
-          <div class="yp-tab active" data-tab="config">筛选规则</div>
-          <div class="yp-tab" data-tab="ai">AI设置</div>
-          <div class="yp-tab" data-tab="logs">运行日志</div>
-          <div class="yp-tab" data-tab="history">记录/配置</div>
+          <div class="yp-tab active" data-tab="config">筛选</div>
+          <div class="yp-tab" data-tab="ai">AI</div>
+          <div class="yp-tab" data-tab="feishu">飞书</div>
+          <div class="yp-tab" data-tab="logs">日志</div>
+          <div class="yp-tab" data-tab="history">记录</div>
         </div>
 
         <div class="yp-body">
@@ -1958,6 +2193,63 @@ interface aiFiltering {
             </div>
           </div>
 
+          <!-- 飞书多维表格同步设置页 -->
+          <div class="yp-tab-pane" data-pane="feishu">
+            <label class="yp-check-row" style="font-weight:700;color:#0f172a;margin-bottom:8px;">
+              <input type="checkbox" id="yp-feishu-enable" />
+              <span>启用飞书多维表格同步</span>
+            </label>
+
+            <div class="yp-feishu-tip">
+              <div class="yp-feishu-tip-title">请使用自动创建的模板表</div>
+              <div>请填写已有多维表格的 App Token（或直接粘贴表格链接），点击「自动创建模板表」。其他 Table ID 因字段不一致可能报错，请勿修改模板字段名和类型。</div>
+              <div class="yp-feishu-links">
+                <a class="yp-pill-btn" href="https://open.feishu.cn/app" target="_blank" rel="noreferrer">创建应用</a>
+                <a class="yp-pill-btn" href="https://open.feishu.cn/document/server-docs/docs/bitable-v1/bitable-overview" target="_blank" rel="noreferrer">AppToken获取文档</a>
+                <button type="button" class="yp-pill-btn" id="yp-feishu-copy-perm-btn">复制批量开通权限</button>
+              </div>
+            </div>
+
+            <div class="yp-field">
+              <label class="yp-label">App ID</label>
+              <input class="yp-input" type="text" id="yp-feishu-app-id" placeholder="cli_xxxxxxxxxxxxxxxx" />
+            </div>
+
+            <div class="yp-field">
+              <label class="yp-label">App Secret</label>
+              <input class="yp-input" type="password" id="yp-feishu-app-secret" placeholder="飞书应用 App Secret" />
+            </div>
+
+            <div class="yp-field">
+              <label class="yp-label">App Token <span class="yp-hint">支持直接粘贴多维表/知识库链接</span></label>
+              <input class="yp-input" type="text" id="yp-feishu-app-token" placeholder="如 bascnxxxxxxxxxxxx 或 https://xxx.feishu.cn/base/..." />
+            </div>
+
+            <div class="yp-field">
+              <label class="yp-label">Table ID <span class="yp-hint">点右侧自动生成模板表</span></label>
+              <div style="display:flex;gap:6px;">
+                <input class="yp-input" type="text" id="yp-feishu-table-id" placeholder="tblxxxxxxxxxxxx" style="flex:1;" />
+                <button type="button" class="yp-btn yp-btn-ghost" id="yp-feishu-create-tbl-btn" style="height:31px;white-space:nowrap;">自动创建</button>
+              </div>
+            </div>
+
+            <label class="yp-check-row">
+              <input type="checkbox" id="yp-feishu-only-applied" />
+              <span>仅同步「已投递」岗位（不勾选则同步全部AI筛选结果）</span>
+            </label>
+
+            <div class="yp-feishu-note">
+              访问 Token 由扩展后台自动获取及刷新，无需填写。应用需开通多维表格读写权限，并拥有目标文档编辑权限（右上角更多 → 添加文档应用）。启用后每处理 5 个岗位、暂停或停止时自动同步。密钥仅保存在本地浏览器，请勿分享。
+            </div>
+
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="yp-btn yp-btn-primary" id="yp-feishu-save-btn" style="height:30px;font-size:12px;">保存飞书配置</button>
+              <button type="button" class="yp-btn yp-btn-ghost" id="yp-feishu-test-btn" style="height:30px;">测试连接</button>
+              <button type="button" class="yp-btn yp-btn-ghost" id="yp-feishu-sync-now-btn" style="height:30px;">立即同步 (0)</button>
+            </div>
+            <div id="yp-feishu-status" style="font-size:11.5px;color:#64748b;margin-top:6px;"></div>
+          </div>
+
           <!-- 日志页 -->
           <div class="yp-tab-pane" data-pane="logs">
             <div class="yp-log-toolbar">
@@ -2051,6 +2343,17 @@ interface aiFiltering {
       aiFilterPromptSys: $('yp-ai-filter-prompt'),
       aiGreetingEnable: $('yp-ai-greeting-enable'),
       aiGreetingPromptUser: $('yp-ai-greeting-prompt'),
+      feishuEnable: $('yp-feishu-enable'),
+      feishuAppId: $('yp-feishu-app-id'),
+      feishuAppSecret: $('yp-feishu-app-secret'),
+      feishuAppToken: $('yp-feishu-app-token'),
+      feishuTableId: $('yp-feishu-table-id'),
+      feishuOnlyApplied: $('yp-feishu-only-applied'),
+      feishuCreateTblBtn: $('yp-feishu-create-tbl-btn'),
+      feishuSaveBtn: $('yp-feishu-save-btn'),
+      feishuTestBtn: $('yp-feishu-test-btn'),
+      feishuSyncNowBtn: $('yp-feishu-sync-now-btn'),
+      feishuStatus: $('yp-feishu-status'),
       jsonBox: $('yp-json-box'),
       logBox: $('yp-log-box'),
       historyList: $('yp-history-list'),
@@ -2143,17 +2446,120 @@ interface aiFiltering {
     });
 
     $('yp-reset-cfg-btn').addEventListener('click', () => {
-      if (!window.confirm('确定恢复为默认配置吗？（会保留你已填的 API Key）')) return;
+      if (!window.confirm('确定恢复为默认配置吗？（会保留你已填的 AI Key 与飞书密钥）')) return;
       const keepKey = state.config.aiApiKey;
       const keepUrl = state.config.aiBaseUrl;
       const keepModel = state.config.aiModel;
+      const keepFeishu = structuredClone(state.config.feishu || DEFAULT_CONFIG.feishu);
       state.config = structuredClone(DEFAULT_CONFIG);
       state.config.aiApiKey = keepKey;
       state.config.aiBaseUrl = keepUrl;
       state.config.aiModel = keepModel;
+      state.config.feishu = keepFeishu;
       saveConfig();
       applyConfigToUI();
       addLog('info', '已恢复默认配置');
+    });
+
+    // 飞书多维表格操作事件
+    $('yp-feishu-copy-perm-btn').addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(FEISHU_PERMISSIONS_JSON);
+        state.ui.feishuStatus.style.color = '#059669';
+        state.ui.feishuStatus.textContent = '已复制批量开通权限 JSON！在飞书开放平台 → 权限管理 → 批量导入即可。';
+      } catch (_) {
+        state.ui.feishuStatus.style.color = '#d97706';
+        state.ui.feishuStatus.textContent = '复制失败，请检查浏览器剪贴板权限。';
+      }
+    });
+
+    state.ui.feishuSaveBtn.addEventListener('click', () => {
+      readConfigFromUI();
+      saveConfig();
+      state.ui.feishuStatus.style.color = '#059669';
+      state.ui.feishuStatus.textContent = '飞书配置已保存到本机浏览器。';
+      addLog('info', '已保存飞书多维表格配置');
+    });
+
+    state.ui.feishuTestBtn.addEventListener('click', () => {
+      readConfigFromUI();
+      saveConfig();
+      const f = state.config.feishu;
+      state.ui.feishuStatus.style.color = '#64748b';
+      state.ui.feishuStatus.textContent = '正在获取访问 Token 并测试连接...';
+      state.ui.feishuTestBtn.disabled = true;
+      chrome.runtime.sendMessage(
+        {
+          type: 'FEISHU_TEST_CONNECTION',
+          appId: f.appId,
+          appSecret: f.appSecret,
+          appToken: f.appToken
+        },
+        (resp) => {
+          state.ui.feishuTestBtn.disabled = false;
+          if (chrome.runtime.lastError || !resp?.ok) {
+            state.ui.feishuStatus.style.color = '#dc2626';
+            state.ui.feishuStatus.textContent = `连接失败：${chrome.runtime.lastError?.message || resp?.error || '未知错误'}`;
+          } else {
+            if (resp.resolvedAppToken && resp.resolvedAppToken !== f.appToken) {
+              state.config.feishu.appToken = resp.resolvedAppToken;
+              state.ui.feishuAppToken.value = resp.resolvedAppToken;
+              saveConfig();
+            }
+            state.ui.feishuStatus.style.color = '#059669';
+            state.ui.feishuStatus.textContent = resp.resolvedAppToken
+              ? `连接成功！已识别 App Token: ${resp.resolvedAppToken}`
+              : '连接成功！应用凭证有效（Token 自动刷新）。';
+          }
+        }
+      );
+    });
+
+    state.ui.feishuCreateTblBtn.addEventListener('click', () => {
+      readConfigFromUI();
+      saveConfig();
+      const f = state.config.feishu;
+      state.ui.feishuStatus.style.color = '#64748b';
+      state.ui.feishuStatus.textContent = '正在多维表格中自动创建模板表...';
+      state.ui.feishuCreateTblBtn.disabled = true;
+      chrome.runtime.sendMessage(
+        {
+          type: 'FEISHU_CREATE_TEMPLATE_TABLE',
+          appId: f.appId,
+          appSecret: f.appSecret,
+          appToken: f.appToken,
+          tableName: f.tableName || '鱼泡AI求职记录'
+        },
+        (resp) => {
+          state.ui.feishuCreateTblBtn.disabled = false;
+          if (chrome.runtime.lastError || !resp?.ok) {
+            state.ui.feishuStatus.style.color = '#dc2626';
+            state.ui.feishuStatus.textContent = `创建失败：${chrome.runtime.lastError?.message || resp?.error || '未知错误'}`;
+          } else {
+            state.config.feishu.appToken = resp.appToken || f.appToken;
+            state.config.feishu.tableId = resp.tableId;
+            state.ui.feishuAppToken.value = state.config.feishu.appToken;
+            state.ui.feishuTableId.value = resp.tableId;
+            saveConfig();
+            state.ui.feishuStatus.style.color = '#059669';
+            state.ui.feishuStatus.textContent = resp.reused
+              ? `已关联已有模板表「${resp.tableName}」(Table ID: ${resp.tableId})`
+              : `模板表「${resp.tableName}」创建成功！已自动填入 Table ID: ${resp.tableId}`;
+            addLog('success', `飞书模板表就绪：${resp.tableName} (${resp.tableId})`);
+          }
+        }
+      );
+    });
+
+    state.ui.feishuSyncNowBtn.addEventListener('click', () => {
+      readConfigFromUI();
+      saveConfig();
+      if (state.feishuQueue.length === 0) {
+        state.ui.feishuStatus.style.color = '#64748b';
+        state.ui.feishuStatus.textContent = '当前没有待同步的岗位记录。';
+        return;
+      }
+      flushFeishuQueue('手动立即同步');
     });
 
     state.ui.areaPreset.addEventListener('change', () => {
@@ -2213,7 +2619,7 @@ interface aiFiltering {
     applyConfigToUI();
     renderHistory();
     updateUIStatus();
-    addLog('info', '鱼泡AI求职助手 v2.0 已就绪。可在「筛选规则」设置条件，或在「记录/配置」导入 JSON 配置；建议先勾选“仅试跑筛选”测试！');
+    addLog('info', '鱼泡AI求职助手 v2.1 已就绪。支持多维规则筛选、AI打分与招呼语、以及飞书多维表格自动同步；建议先勾选“仅试跑筛选”测试！');
   }
 
   // ==================== 启动入口 ====================

@@ -1,7 +1,9 @@
-// 鱼泡AI求职助手 v2.0 - Background Service Worker
-// 负责：AI 加减分筛选 (aiFiltering)、AI 招呼语生成 (aiGreeting)、桌面通知及跨标签页聊天协作
+// 鱼泡AI求职助手 v2.1 - Background Service Worker
+// 负责：AI 加减分筛选 (aiFiltering)、AI 招呼语生成 (aiGreeting)、飞书多维表格自动建表与批量同步、桌面通知及跨标签页聊天协作
 
 const PENDING_CHAT_KEY = 'yp_pending_chat_task';
+const FEISHU_BASE = 'https://open.feishu.cn/open-apis';
+const feishuTokenCache = new Map(); // key: appId -> { token, expireAt }
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.storage.local.get(['yp_applied_map'], (res) => {
@@ -78,6 +80,203 @@ async function callOpenAICompatible({ baseUrl, apiKey, model, messages, temperat
   }
 }
 
+// ==================== 飞书多维表格开放平台 API ====================
+async function feishuFetch(endpoint, token, options = {}) {
+  const headers = {
+    'Content-Type': 'application/json; charset=utf-8',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(options.headers || {})
+  };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25000);
+  try {
+    const resp = await fetch(`${FEISHU_BASE}${endpoint}`, {
+      ...options,
+      headers,
+      signal: controller.signal
+    });
+    const text = await resp.text();
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch (_) {
+      throw new Error(`飞书返回非 JSON (HTTP ${resp.status}): ${text.slice(0, 140)}`);
+    }
+    if (!resp.ok || data.code !== 0) {
+      throw new Error(`飞书API失败 (code=${data.code}): ${data.msg || text.slice(0, 160)}`);
+    }
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function getFeishuTenantToken(appId, appSecret, forceRefresh = false) {
+  const id = String(appId || '').trim();
+  const secret = String(appSecret || '').trim();
+  if (!id || !secret) throw new Error('请先填写飞书 App ID 和 App Secret');
+
+  const cacheKey = `${id}:${secret.slice(0, 6)}`;
+  const cached = feishuTokenCache.get(cacheKey);
+  if (!forceRefresh && cached && Date.now() < cached.expireAt) {
+    return cached.token;
+  }
+
+  const res = await feishuFetch('/auth/v3/tenant_access_token/internal', null, {
+    method: 'POST',
+    body: JSON.stringify({ app_id: id, app_secret: secret })
+  });
+  const token = res.tenant_access_token;
+  if (!token) throw new Error('未获取到 tenant_access_token');
+  const ttlSec = Math.max(300, (Number(res.expire) || 7200) - 300);
+  feishuTokenCache.set(cacheKey, { token, expireAt: Date.now() + ttlSec * 1000 });
+  return token;
+}
+
+// 支持直接填 App Token，或粘贴飞书多维表格 URL / 知识库 Wiki 多维表格 URL
+async function resolveFeishuAppToken(rawInput, token) {
+  const raw = String(rawInput || '').trim();
+  if (!raw) throw new Error('请先填写多维表格 App Token（或粘贴多维表格链接）');
+
+  const baseMatch = raw.match(/\/base\/([A-Za-z0-9]+)/);
+  if (baseMatch) return baseMatch[1];
+
+  const wikiMatch = raw.match(/\/wiki\/([A-Za-z0-9]+)/);
+  if (wikiMatch) {
+    const nodeRes = await feishuFetch(`/wiki/v2/spaces/get_node?token=${encodeURIComponent(wikiMatch[1])}`, token);
+    const objToken = nodeRes.data?.node?.obj_token;
+    const objType = nodeRes.data?.node?.obj_type;
+    if (!objToken || objType !== 'bitable') {
+      throw new Error('该知识库链接不是多维表格节点，请确认链接或直接填写 App Token');
+    }
+    return objToken;
+  }
+
+  // 去掉可能附带的 query 参数
+  return raw.split(/[?#]/)[0].trim();
+}
+
+const FEISHU_TEMPLATE_FIELDS = [
+  { field_name: '岗位名称', type: 1 },
+  { field_name: '公司名称', type: 1 },
+  { field_name: '薪资', type: 1 },
+  { field_name: '工作地点', type: 1 },
+  { field_name: '经验学历', type: 1 },
+  { field_name: '招聘人', type: 1 },
+  {
+    field_name: '处理结果',
+    type: 3,
+    property: {
+      options: [
+        { name: '已投递' },
+        { name: '试跑命中' },
+        { name: 'AI淘汰' },
+        { name: '规则跳过' },
+        { name: '投递失败' }
+      ]
+    }
+  },
+  { field_name: '投递动作', type: 1 },
+  { field_name: 'AI评分', type: 2 },
+  { field_name: '评估/跳过原因', type: 1 },
+  { field_name: 'AI招呼语', type: 1 },
+  { field_name: '处理时间', type: 1 },
+  { field_name: '岗位链接', type: 15 },
+  { field_name: '岗位ID', type: 1 }
+];
+
+async function createFeishuTemplateTable({ appId, appSecret, appToken, tableName }) {
+  const token = await getFeishuTenantToken(appId, appSecret);
+  const resolvedAppToken = await resolveFeishuAppToken(appToken, token);
+  const name = String(tableName || '鱼泡AI求职记录').trim();
+
+  // 先尝试检查是否存在同名模板表（若未开读取权限 99991672 则直接新建）
+  try {
+    const listRes = await feishuFetch(
+      `/bitable/v1/apps/${encodeURIComponent(resolvedAppToken)}/tables?page_size=100`,
+      token
+    );
+    const existing = (listRes.data?.items || []).find((t) => t.name === name);
+    if (existing?.table_id) {
+      return {
+        appToken: resolvedAppToken,
+        tableId: existing.table_id,
+        tableName: existing.name,
+        reused: true
+      };
+    }
+  } catch (e) {
+    if (!String(e.message).includes('99991672')) {
+      throw e;
+    }
+  }
+
+  const createRes = await feishuFetch(`/bitable/v1/apps/${encodeURIComponent(resolvedAppToken)}/tables`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      table: {
+        name,
+        default_view_name: '全部求职记录',
+        fields: FEISHU_TEMPLATE_FIELDS
+      }
+    })
+  });
+  const tableId = createRes.data?.table_id;
+  if (!tableId) throw new Error('建表成功但未返回 table_id');
+  return { appToken: resolvedAppToken, tableId, tableName: name, reused: false };
+}
+
+function toFeishuRecordFields(item) {
+  const fields = {
+    '岗位名称': String(item.jobName || ''),
+    '公司名称': String(item.companyName || ''),
+    '薪资': String(item.salary || ''),
+    '工作地点': String(item.address || ''),
+    '经验学历': String(item.expEdu || ''),
+    '招聘人': String(item.hrInfo || ''),
+    '处理结果': String(item.resultStatus || '已投递'),
+    '投递动作': String(item.action || ''),
+    '评估/跳过原因': String(item.reason || ''),
+    'AI招呼语': String(item.aiGreeting || ''),
+    '处理时间': String(item.time || ''),
+    '岗位ID': String(item.jobId || '')
+  };
+  if (typeof item.aiScore === 'number' && Number.isFinite(item.aiScore)) {
+    fields['AI评分'] = item.aiScore;
+  }
+  if (item.url && /^https?:\/\//i.test(item.url)) {
+    fields['岗位链接'] = { text: '查看岗位', link: item.url };
+  }
+  return fields;
+}
+
+async function syncRecordsToFeishu({ appId, appSecret, appToken, tableId, records }) {
+  if (!Array.isArray(records) || records.length === 0) {
+    return { synced: 0 };
+  }
+  const tid = String(tableId || '').trim();
+  if (!tid) throw new Error('请先填写 Table ID 或点击「自动创建模板表」');
+
+  const token = await getFeishuTenantToken(appId, appSecret);
+  const resolvedAppToken = await resolveFeishuAppToken(appToken, token);
+
+  let synced = 0;
+  const chunkSize = 100;
+  for (let i = 0; i < records.length; i += chunkSize) {
+    const slice = records.slice(i, i + chunkSize).map((item) => ({ fields: toFeishuRecordFields(item) }));
+    await feishuFetch(
+      `/bitable/v1/apps/${encodeURIComponent(resolvedAppToken)}/tables/${encodeURIComponent(tid)}/records/batch_create`,
+      token,
+      {
+        method: 'POST',
+        body: JSON.stringify({ records: slice })
+      }
+    );
+    synced += slice.length;
+  }
+  return { synced, appToken: resolvedAppToken };
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || !msg.type) return;
 
@@ -152,6 +351,45 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         sendResponse({ ok: true, greeting });
       })
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (msg.type === 'FEISHU_TEST_CONNECTION') {
+    (async () => {
+      const token = await getFeishuTenantToken(msg.appId, msg.appSecret, true);
+      let resolvedAppToken = '';
+      if (msg.appToken && String(msg.appToken).trim()) {
+        resolvedAppToken = await resolveFeishuAppToken(msg.appToken, token);
+      }
+      return { ok: true, resolvedAppToken };
+    })()
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (msg.type === 'FEISHU_CREATE_TEMPLATE_TABLE') {
+    createFeishuTemplateTable({
+      appId: msg.appId,
+      appSecret: msg.appSecret,
+      appToken: msg.appToken,
+      tableName: msg.tableName
+    })
+      .then((res) => sendResponse({ ok: true, ...res }))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (msg.type === 'FEISHU_SYNC_RECORDS') {
+    syncRecordsToFeishu({
+      appId: msg.appId,
+      appSecret: msg.appSecret,
+      appToken: msg.appToken,
+      tableId: msg.tableId,
+      records: msg.records
+    })
+      .then((res) => sendResponse({ ok: true, ...res }))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
   }
