@@ -39,7 +39,7 @@ function extractJsonObject(rawText) {
   }
 }
 
-async function callOpenAICompatible({ baseUrl, apiKey, model, messages, temperature = 0.25, disableThinking = true }) {
+async function callOpenAICompatible({ baseUrl, apiKey, model, messages, temperature = 0.25, disableThinking = true, externalSignal = null }) {
   const endpoint = buildChatCompletionsUrl(baseUrl);
   if (!endpoint) throw new Error('API Base URL 不能为空');
   if (!model) throw new Error('模型名称不能为空');
@@ -60,7 +60,12 @@ async function callOpenAICompatible({ baseUrl, apiKey, model, messages, temperat
       body.thinking = { type: 'disabled' };
     }
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort('TIMEOUT'), 90000);
+    const onExternalAbort = () => controller.abort('USER_CANCELLED');
+    if (externalSignal) {
+      if (externalSignal.aborted) throw new Error('请求已取消');
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    const timer = setTimeout(() => controller.abort('TIMEOUT'), 120000);
     try {
       const resp = await fetch(endpoint, {
         method: 'POST',
@@ -72,11 +77,15 @@ async function callOpenAICompatible({ baseUrl, apiKey, model, messages, temperat
       return { ok: resp.ok, status: resp.status, text };
     } catch (err) {
       if (controller.signal.aborted) {
-        throw new Error('AI 请求超时（超过 90 秒无响应，建议换更快模型如 glm-4.5-air / glm-4-flash 或检查模型名）');
+        if (controller.signal.reason === 'USER_CANCELLED') {
+          throw new Error('任务已手动停止，请求已取消');
+        }
+        throw new Error('AI 请求超时（超过 120 秒无响应，建议换更快模型如 glm-4.5-air / glm-4-flash 或检查模型名/Key）');
       }
       throw err;
     } finally {
       clearTimeout(timer);
+      if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
     }
   };
 
@@ -98,6 +107,132 @@ async function callOpenAICompatible({ baseUrl, apiKey, model, messages, temperat
   if (!content) throw new Error('模型返回内容为空');
   return String(content);
 }
+
+// ==================== 长连接 Port 处理 AI 请求（防止 MV3 Service Worker 30s 休眠） ====================
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== 'yp-ai-port') return;
+  const abortCtrl = new AbortController();
+  let heartbeat = null;
+  let closed = false;
+
+  const cleanup = () => {
+    closed = true;
+    if (heartbeat) {
+      clearInterval(heartbeat);
+      heartbeat = null;
+    }
+  };
+
+  port.onDisconnect.addListener(() => {
+    cleanup();
+    abortCtrl.abort();
+  });
+
+  port.onMessage.addListener(async (msg) => {
+    if (!msg || !msg.type) return;
+    const t0 = Date.now();
+    // 每 8 秒发送一次心跳，保证 Service Worker 持续活跃且让前端显示实时等待秒数
+    heartbeat = setInterval(() => {
+      if (closed) return;
+      try {
+        port.postMessage({ type: 'HEARTBEAT', elapsedSec: Math.round((Date.now() - t0) / 1000) });
+      } catch (_) {
+        cleanup();
+      }
+    }, 8000);
+
+    const safePost = (payload) => {
+      cleanup();
+      try {
+        port.postMessage(payload);
+      } catch (_) {}
+    };
+
+    try {
+      if (msg.type === 'AI_TEST_CONNECTION') {
+        const content = await callOpenAICompatible({
+          baseUrl: msg.baseUrl,
+          apiKey: msg.apiKey,
+          model: msg.model,
+          disableThinking: msg.disableThinking !== false,
+          externalSignal: abortCtrl.signal,
+          messages: [
+            { role: 'system', content: '你是连接测试助手，请只回复 OK。' },
+            { role: 'user', content: 'ping' }
+          ],
+          temperature: 0
+        });
+        safePost({
+          type: 'RESULT',
+          ok: true,
+          reply: stripThink(content).slice(0, 60),
+          elapsedSec: ((Date.now() - t0) / 1000).toFixed(1)
+        });
+      } else if (msg.type === 'AI_FILTER_JOB') {
+        const raw = await callOpenAICompatible({
+          baseUrl: msg.baseUrl,
+          apiKey: msg.apiKey,
+          model: msg.model,
+          disableThinking: msg.disableThinking !== false,
+          externalSignal: abortCtrl.signal,
+          messages: msg.messages,
+          temperature: 0.2
+        });
+        const parsed = extractJsonObject(raw);
+        if (!parsed || (!Array.isArray(parsed.positive) && !Array.isArray(parsed.negative))) {
+          safePost({
+            type: 'RESULT',
+            ok: false,
+            error: `AI 返回非标准加减分 JSON: ${stripThink(raw).slice(0, 140)}`
+          });
+          return;
+        }
+        const positive = Array.isArray(parsed.positive) ? parsed.positive : [];
+        const negative = Array.isArray(parsed.negative) ? parsed.negative : [];
+        const posSum = positive.reduce((acc, it) => acc + Math.abs(Number(it?.score) || 0), 0);
+        const negSum = negative.reduce((acc, it) => acc + Math.abs(Number(it?.score) || 0), 0);
+        safePost({
+          type: 'RESULT',
+          ok: true,
+          totalScore: posSum - negSum,
+          posSum,
+          negSum,
+          positive,
+          negative,
+          elapsedSec: ((Date.now() - t0) / 1000).toFixed(1)
+        });
+      } else if (msg.type === 'AI_GENERATE_GREETING') {
+        const raw = await callOpenAICompatible({
+          baseUrl: msg.baseUrl,
+          apiKey: msg.apiKey,
+          model: msg.model,
+          disableThinking: msg.disableThinking !== false,
+          externalSignal: abortCtrl.signal,
+          messages: msg.messages,
+          temperature: 0.55
+        });
+        const greeting = stripThink(raw)
+          .replace(/^```[\s\S]*?\n|```$/g, '')
+          .replace(/^["'“”]+|["'“”]+$/g, '')
+          .replace(/[*>#`]/g, '')
+          .trim()
+          .slice(0, 290);
+        if (!greeting) {
+          safePost({ type: 'RESULT', ok: false, error: 'AI 生成招呼语为空' });
+          return;
+        }
+        safePost({
+          type: 'RESULT',
+          ok: true,
+          greeting,
+          elapsedSec: ((Date.now() - t0) / 1000).toFixed(1)
+        });
+      }
+    } catch (err) {
+      safePost({ type: 'RESULT', ok: false, error: err?.message || String(err) });
+    }
+  });
+});
 
 // ==================== 飞书多维表格开放平台 API ====================
 async function feishuFetch(endpoint, token, options = {}) {

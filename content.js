@@ -236,6 +236,7 @@ interface aiFiltering {
     feishuQueue: [],
     feishuSyncedMap: {},
     feishuSyncing: false,
+    activeAIPort: null,
     running: false,
     paused: false,
     stopRequested: false,
@@ -1081,51 +1082,86 @@ interface aiFiltering {
     return { pass: true };
   }
 
-  // ==================== AI 调用（双阶段筛选与招呼语） ====================
-  function callAIFilter(detailInfo) {
-    const messages = renderPromptMessages(state.config.aiFiltering.prompt, detailInfo);
+  // ==================== AI 调用（长连接 Port + 心跳保活，杜绝 MV3 30s 休眠挂死） ====================
+  function requestAIThroughPort(payload, onHeartbeat) {
     return new Promise((resolve) => {
-      chrome.runtime.sendMessage(
-        {
-          type: 'AI_FILTER_JOB',
-          baseUrl: state.config.aiBaseUrl,
-          apiKey: state.config.aiApiKey,
-          model: state.config.aiModel,
-          disableThinking: state.config.aiDisableThinking !== false,
-          messages
-        },
-        (resp) => {
-          if (chrome.runtime.lastError) {
-            resolve({ ok: false, error: chrome.runtime.lastError.message });
-            return;
-          }
-          resolve(resp || { ok: false, error: 'AI 无响应' });
+      let settled = false;
+      let port = null;
+      const done = (res) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(hardTimer);
+        if (state.activeAIPort === port) state.activeAIPort = null;
+        try {
+          port?.disconnect();
+        } catch (_) {}
+        resolve(res);
+      };
+
+      const hardTimer = setTimeout(() => {
+        done({ ok: false, error: 'AI 等待超时（>125秒），已自动跳过' });
+      }, 125000);
+
+      try {
+        port = chrome.runtime.connect({ name: 'yp-ai-port' });
+        state.activeAIPort = port;
+      } catch (err) {
+        done({ ok: false, error: `无法连接扩展后台（请刷新网页重试）：${err?.message || err}` });
+        return;
+      }
+
+      port.onMessage.addListener((msg) => {
+        if (!msg) return;
+        if (msg.type === 'HEARTBEAT') {
+          if (typeof onHeartbeat === 'function') onHeartbeat(msg.elapsedSec);
+        } else if (msg.type === 'RESULT') {
+          done(msg);
         }
-      );
+      });
+
+      port.onDisconnect.addListener(() => {
+        if (!settled) {
+          const errMsg = chrome.runtime.lastError?.message || '后台连接被中断（可能是扩展已刷新或手动停止）';
+          done({ ok: false, error: errMsg });
+        }
+      });
+
+      try {
+        port.postMessage(payload);
+      } catch (err) {
+        done({ ok: false, error: `发送 AI 请求失败：${err?.message || err}` });
+      }
     });
   }
 
-  function callAIGreeting(detailInfo) {
+  function callAIFilter(detailInfo, onHeartbeat) {
+    const messages = renderPromptMessages(state.config.aiFiltering.prompt, detailInfo);
+    return requestAIThroughPort(
+      {
+        type: 'AI_FILTER_JOB',
+        baseUrl: state.config.aiBaseUrl,
+        apiKey: state.config.aiApiKey,
+        model: state.config.aiModel,
+        disableThinking: state.config.aiDisableThinking !== false,
+        messages
+      },
+      onHeartbeat
+    );
+  }
+
+  function callAIGreeting(detailInfo, onHeartbeat) {
     const messages = renderPromptMessages(state.config.aiGreeting.prompt, detailInfo);
-    return new Promise((resolve) => {
-      chrome.runtime.sendMessage(
-        {
-          type: 'AI_GENERATE_GREETING',
-          baseUrl: state.config.aiBaseUrl,
-          apiKey: state.config.aiApiKey,
-          model: state.config.aiModel,
-          disableThinking: state.config.aiDisableThinking !== false,
-          messages
-        },
-        (resp) => {
-          if (chrome.runtime.lastError) {
-            resolve({ ok: false, error: chrome.runtime.lastError.message });
-            return;
-          }
-          resolve(resp || { ok: false, error: 'AI 无响应' });
-        }
-      );
-    });
+    return requestAIThroughPort(
+      {
+        type: 'AI_GENERATE_GREETING',
+        baseUrl: state.config.aiBaseUrl,
+        apiKey: state.config.aiApiKey,
+        model: state.config.aiModel,
+        disableThinking: state.config.aiDisableThinking !== false,
+        messages
+      },
+      onHeartbeat
+    );
   }
 
   function sendNotification(title, message) {
@@ -1503,7 +1539,14 @@ interface aiFiltering {
         let aiSummaryReason = '';
         if (state.config.aiFiltering?.enable) {
           setCardBadge(cardEl, 'working', 'AI评委打分...');
-          const aiRes = await callAIFilter(detailInfo);
+          addLog('info', `正在 AI 筛选 [${detailInfo.jobName} | ${detailInfo.salary} | ${detailInfo.companyName}] (模型: ${state.config.aiModel})...`);
+          const aiRes = await callAIFilter(detailInfo, (sec) => {
+            setCardBadge(cardEl, 'working', `AI打分 ${sec}s...`);
+            if (sec === 16 || sec === 32 || sec === 64) {
+              addLog('info', `  └ AI 仍在响应中（已等待 ${sec}s）...`);
+            }
+          });
+          if (state.stopRequested) break;
           if (!aiRes.ok) {
             addLog('warn', `AI筛选失败（已跳过防误投）：${aiRes.error}`);
             state.stats.failed++;
@@ -1548,7 +1591,11 @@ interface aiFiltering {
         const needChatAction = state.config.actionMode === 'chat' || state.config.actionMode === 'both';
         if (state.config.aiGreeting?.enable && needChatAction) {
           setCardBadge(cardEl, 'working', 'AI写招呼语...');
-          const greetRes = await callAIGreeting(detailInfo);
+          addLog('info', `正在 AI 生成招呼语 [${detailInfo.jobName}]...`);
+          const greetRes = await callAIGreeting(detailInfo, (sec) => {
+            setCardBadge(cardEl, 'working', `写招呼语 ${sec}s...`);
+          });
+          if (state.stopRequested) break;
           if (greetRes.ok) {
             aiGreetingText = greetRes.greeting;
             addLog('info', `  └ AI招呼语 (${greetRes.elapsedSec || '?'}s)：${aiGreetingText}`);
@@ -1670,6 +1717,12 @@ interface aiFiltering {
     if (!state.running) return;
     state.stopRequested = true;
     state.paused = false;
+    if (state.activeAIPort) {
+      try {
+        state.activeAIPort.disconnect();
+      } catch (_) {}
+      state.activeAIPort = null;
+    }
     updateUIStatus();
     addLog('warn', '正在停止任务...');
   }
@@ -2631,13 +2684,13 @@ interface aiFiltering {
       addLog('info', `已保存 AI 配置（模型：${state.config.aiModel || '未填'}）`);
     });
 
-    state.ui.aiTestBtn.addEventListener('click', () => {
+    state.ui.aiTestBtn.addEventListener('click', async () => {
       readConfigFromUI();
       saveConfig();
       state.ui.aiTestStatus.style.color = '#64748b';
       state.ui.aiTestStatus.textContent = '测试中...';
       state.ui.aiTestBtn.disabled = true;
-      chrome.runtime.sendMessage(
+      const resp = await requestAIThroughPort(
         {
           type: 'AI_TEST_CONNECTION',
           baseUrl: state.config.aiBaseUrl,
@@ -2645,17 +2698,18 @@ interface aiFiltering {
           model: state.config.aiModel,
           disableThinking: state.config.aiDisableThinking !== false
         },
-        (resp) => {
-          state.ui.aiTestBtn.disabled = false;
-          if (chrome.runtime.lastError || !resp?.ok) {
-            state.ui.aiTestStatus.style.color = '#dc2626';
-            state.ui.aiTestStatus.textContent = `失败：${chrome.runtime.lastError?.message || resp?.error || '未知错误'}`;
-          } else {
-            state.ui.aiTestStatus.style.color = '#059669';
-            state.ui.aiTestStatus.textContent = `连接成功 (${resp.reply} · ${resp.elapsedSec || '?'}s)`;
-          }
+        (sec) => {
+          state.ui.aiTestStatus.textContent = `等待响应中 (${sec}s)...`;
         }
       );
+      state.ui.aiTestBtn.disabled = false;
+      if (!resp?.ok) {
+        state.ui.aiTestStatus.style.color = '#dc2626';
+        state.ui.aiTestStatus.textContent = `失败：${resp?.error || '未知错误'}`;
+      } else {
+        state.ui.aiTestStatus.style.color = '#059669';
+        state.ui.aiTestStatus.textContent = `连接成功 (${resp.reply} · ${resp.elapsedSec || '?'}s)`;
+      }
     });
 
     // 所有输入变更实时保存（同时监听 input 防抖 + change 立即保存，防止粘贴后未失焦直接刷新丢失）

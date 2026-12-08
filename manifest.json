@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "鱼泡AI求职助手",
-  "version": "2.1.4",
+  "version": "2.1.5",
   "description": "鱼泡直聘 AI 求职与自动投递助手：支持岗位/JD/公司/薪资/区域/测距过滤、同公司与同HR去重、加减分制 AI 筛选、AI 定制招呼语、飞书多维表格自动同步与 JSON 配置导入导出。",
   "permissions": [
     "storage",
