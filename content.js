@@ -1216,34 +1216,125 @@ interface aiFiltering {
     return { hadModal: true, ok: false, reason: '弹出未知弹窗，未找到确认发送按钮' };
   }
 
+  // 拦截 AI 拒答/模板占位符提示，绝不误发给 HR
+  function isInvalidAiGreeting(text) {
+    const t = String(text || '').trim();
+    if (!t || t.length < 8) return true;
+    return /(模板占位符|请把您的真实简历|请提供.*简历|无法据此写出|没有实际的工作经验|请替换为你)/.test(t);
+  }
+
+  // 检测鱼泡聊天框右下角字数统计（如 "0/300"）是否大于 0，或发送按钮是否已亮起
+  function isFishEditorReadyToSend(sendBtn) {
+    if (!sendBtn) return false;
+    const footer = sendBtn.closest('.fb-chat-footer') || sendBtn.parentElement;
+    const counterText = (footer?.innerText || '').match(/(\d+)\s*\/\s*300/);
+    if (counterText) {
+      return Number(counterText[1]) > 0 && !sendBtn.disabled;
+    }
+    return !sendBtn.disabled && !sendBtn.classList.contains('disabled');
+  }
+
   async function typeAndSendInFishEditor(text) {
+    if (isInvalidAiGreeting(text)) {
+      return { ok: false, detail: '检测到简历仍为占位符或AI拒答内容，已拦截未发送！请先在「记录」页导入你的真实简历配置' };
+    }
+
     const editor = document.querySelector('div.fb-editor[data-fish-editor="true"][contenteditable="true"]');
     const sendBtn = document.querySelector('.fb-chat-footer button.btn-send');
     if (!editor || !sendBtn) return { ok: false, detail: '未找到聊天输入框或发送按钮' };
 
     editor.focus();
-    await sleep(150);
-    document.execCommand('selectAll', false, null);
+    await sleep(160);
+
+    // 清空已有草稿
+    const sel = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(editor);
+    sel?.removeAllRanges();
+    sel?.addRange(range);
     document.execCommand('delete', false, null);
-    await sleep(80);
+    await sleep(100);
 
-    const inserted = document.execCommand('insertText', false, text);
-    editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
-    await sleep(250);
+    // 方式 1（优先）：派发原生 ClipboardEvent('paste')，Slate/FishEditor 会同步内部 State 并刷新 0/300 计数
+    try {
+      const dt = new DataTransfer();
+      dt.setData('text/plain', text);
+      const pasteEvt = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+      editor.dispatchEvent(pasteEvt);
+      await sleep(320);
+    } catch (_) {}
 
-    if (!inserted || (editor.innerText || '').trim().length < Math.min(4, text.length)) {
+    // 方式 2（兜底）：若字数仍为 0，触发 beforeinput(insertText) + input
+    if (!isFishEditorReadyToSend(sendBtn)) {
       try {
-        const dt = new DataTransfer();
-        dt.setData('text/plain', text);
-        editor.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+        editor.focus();
+        editor.dispatchEvent(
+          new InputEvent('beforeinput', {
+            bubbles: true,
+            cancelable: true,
+            inputType: 'insertText',
+            data: text
+          })
+        );
         await sleep(250);
       } catch (_) {}
     }
 
-    if (!(editor.innerText || '').trim()) return { ok: false, detail: '招呼语写入编辑器失败' };
+    // 方式 3（最后兜底）：execCommand insertText
+    if (!isFishEditorReadyToSend(sendBtn)) {
+      editor.focus();
+      document.execCommand('insertText', false, text);
+      editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+      await sleep(280);
+    }
+
+    if (!isFishEditorReadyToSend(sendBtn)) {
+      return { ok: false, detail: '文字已填入但编辑器字数仍为 0/300，发送按钮未激活' };
+    }
+
     sendBtn.click();
-    await sleep(600);
-    return { ok: true, detail: '招呼语已发送' };
+    await sleep(650);
+    return { ok: true, detail: 'AI 定制招呼语已发送' };
+  }
+
+  // 自动关闭鱼泡页面右侧滑出的「消息」抽屉（点击左上角 > 关闭按钮）
+  async function closeInlineChatDrawerIfOpen() {
+    const editor = document.querySelector('div.fb-editor[data-fish-editor="true"]');
+    if (!editor || !isVisible(editor) || isChatPage()) return;
+
+    // 向上查找覆盖在页面右侧的抽屉外层容器
+    let drawer = editor.parentElement;
+    while (drawer && drawer !== document.body) {
+      const rect = drawer.getBoundingClientRect();
+      if (rect.width > 500 && rect.height > 400 && (drawer.innerText || '').includes('消息')) {
+        break;
+      }
+      drawer = drawer.parentElement;
+    }
+    if (!drawer || drawer === document.body) return;
+
+    const dRect = drawer.getBoundingClientRect();
+    // 查找抽屉左上角 80x70 范围内的关闭箭头/图标按钮（图中的 >）
+    const candidates = Array.from(drawer.querySelectorAll('button, svg, i, span, div')).filter((el) => {
+      if (!isVisible(el)) return false;
+      const r = el.getBoundingClientRect();
+      return (
+        r.width >= 8 &&
+        r.width <= 52 &&
+        r.height >= 8 &&
+        r.height <= 52 &&
+        r.left - dRect.left < 70 &&
+        r.top - dRect.top < 64
+      );
+    });
+    if (candidates.length > 0) {
+      candidates[0].click();
+      await sleep(450);
+      return;
+    }
+    // 兜底：尝试触发 Escape 关闭抽屉
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+    await sleep(350);
   }
 
   function waitForChatTaskCallback(timeoutMs) {
@@ -1335,14 +1426,28 @@ interface aiFiltering {
         }
 
         if (finalGreeting) {
-          const inlineEditor = document.querySelector('div.fb-editor[data-fish-editor="true"]');
-          if (inlineEditor && isVisible(inlineEditor)) {
+          // 等待页内聊天抽屉滑出（最多等 2.5 秒）
+          let inlineEditor = null;
+          for (let i = 0; i < 10; i++) {
+            const el = document.querySelector('div.fb-editor[data-fish-editor="true"]');
+            if (el && isVisible(el)) {
+              inlineEditor = el;
+              break;
+            }
+            await sleep(250);
+          }
+          if (inlineEditor) {
             const sendRes = await typeAndSendInFishEditor(finalGreeting);
             chrome.runtime.sendMessage({ type: 'CLEAR_PENDING_CHAT' });
-            addLog(sendRes.ok ? 'success' : 'warn', `页内聊天框：${sendRes.detail}`);
+            addLog(sendRes.ok ? 'success' : 'warn', `消息抽屉：${sendRes.detail}`);
+            await closeInlineChatDrawerIfOpen();
           } else {
             await waitForChatTaskCallback(6500);
           }
+        } else {
+          // 即使不发自定义招呼语，如果点击免费聊弹出了页内消息抽屉，也顺手收起避免挡住列表
+          await sleep(600);
+          await closeInlineChatDrawerIfOpen();
         }
         performed.push(finalGreeting ? 'AI打招呼' : '免费聊');
       } else if (performed.length === 0 && latestBtns.continueChatBtn) {
@@ -1597,8 +1702,12 @@ interface aiFiltering {
           });
           if (state.stopRequested) break;
           if (greetRes.ok) {
-            aiGreetingText = greetRes.greeting;
-            addLog('info', `  └ AI招呼语 (${greetRes.elapsedSec || '?'}s)：${aiGreetingText}`);
+            if (isInvalidAiGreeting(greetRes.greeting)) {
+              addLog('warn', '  └ 拦截 AI 招呼语：检测到简历仍是占位符，请先在「记录」页导入真实简历配置！');
+            } else {
+              aiGreetingText = greetRes.greeting;
+              addLog('info', `  └ AI招呼语 (${greetRes.elapsedSec || '?'}s)：${aiGreetingText}`);
+            }
           } else {
             addLog('warn', `AI生成招呼语失败（将用默认流程）：${greetRes.error}`);
           }
