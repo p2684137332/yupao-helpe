@@ -603,10 +603,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             return { found: false };
           }
 
+          const editorRoot =
+            editor.closest('.fb-chat-editor') ||
+            sendBtn.closest('.fb-chat-editor') ||
+            editor.parentElement?.parentElement ||
+            document.body;
+
           const readCount = () => {
-            const footer = sendBtn.closest('.fb-chat-footer') || sendBtn.parentElement;
-            const m = (footer?.innerText || '').match(/(\d+)\s*\/\s*300/);
+            const m = (editorRoot?.innerText || '').match(/(\d+)\s*\/\s*300/);
             return m ? Number(m[1]) : -1;
+          };
+
+          const hasInputReady = () => {
+            const cnt = readCount();
+            if (cnt >= 0) return cnt > 0;
+            return (editor.innerText || '').trim().length >= Math.min(6, text.length) && !sendBtn.disabled;
           };
 
           const focusEnd = () => {
@@ -660,12 +671,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               focusEnd();
               slateEditor.insertText(text);
               await sleep(280);
-              if (readCount() > 0) methodUsed = 'fiber.insertText';
+              if (hasInputReady()) methodUsed = 'fiber.insertText';
             }
           } catch (_) {}
 
           // 通道 B：MAIN world 原生 ClipboardEvent('paste')（不被隔离世界剥离 clipboardData）
-          if (readCount() <= 0) {
+          if (!hasInputReady()) {
             try {
               await clearAll();
               focusEnd();
@@ -674,7 +685,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
               editor.dispatchEvent(ev);
               // 若 React 绑了 onPaste 但未响应原生事件，尝试直接调用 React props.onPaste
-              if (readCount() <= 0) {
+              if (!hasInputReady()) {
                 const propsKey = Object.keys(editor).find((k) => k.startsWith('__reactProps$'));
                 const rProps = propsKey ? editor[propsKey] : null;
                 if (typeof rProps?.onPaste === 'function') {
@@ -688,12 +699,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 }
               }
               await sleep(320);
-              if (readCount() > 0) methodUsed = 'main.paste';
+              if (hasInputReady()) methodUsed = 'main.paste';
             } catch (_) {}
           }
 
           // 通道 C：MAIN world InputEvent('beforeinput', insertFromPaste / insertText)
-          if (readCount() <= 0) {
+          if (!hasInputReady()) {
             for (const inputType of ['insertFromPaste', 'insertText']) {
               try {
                 await clearAll();
@@ -710,7 +721,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                   })
                 );
                 await sleep(280);
-                if (readCount() > 0) {
+                if (hasInputReady()) {
                   methodUsed = `main.${inputType}`;
                   break;
                 }
@@ -719,35 +730,35 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
 
           // 通道 D：兜底 execCommand + input
-          if (readCount() <= 0) {
+          if (!hasInputReady()) {
             await clearAll();
             focusEnd();
             document.execCommand('insertText', false, text);
             editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
             await sleep(260);
-            if (readCount() > 0) methodUsed = 'main.execCommand';
+            if (hasInputReady()) methodUsed = 'main.execCommand';
           }
 
           const countAfterInput = readCount();
-          if (countAfterInput === 0) {
+          if (!hasInputReady()) {
             return {
               found: true,
               ok: false,
-              detail: `主世界注入后字数仍为 0/300 (btnDisabled=${Boolean(sendBtn.disabled)}, textLen=${(editor.innerText || '').trim().length})`
+              detail: `主世界注入后仍未激活发送 (计数=${countAfterInput}, btnDisabled=${Boolean(sendBtn.disabled)}, textLen=${(editor.innerText || '').trim().length})`
             };
           }
 
           // 点击发送按钮（优先原生 click + React onClick，未清空再用 Enter 兜底）
           sendBtn.click();
           await sleep(650);
-          if (readCount() > 0) {
+          if (hasInputReady()) {
             const propsKey = Object.keys(sendBtn).find((k) => k.startsWith('__reactProps$'));
             if (propsKey && typeof sendBtn[propsKey]?.onClick === 'function') {
               sendBtn[propsKey].onClick({ preventDefault() {}, stopPropagation() {}, target: sendBtn, currentTarget: sendBtn });
               await sleep(650);
             }
           }
-          if (readCount() > 0) {
+          if (hasInputReady()) {
             editor.focus();
             editor.dispatchEvent(
               new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true })
@@ -757,11 +768,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
           const countAfterSend = readCount();
           const nowMsgCount = document.querySelectorAll('.chat-record-body .msg-wrap').length;
-          if (nowMsgCount > prevMsgCount || countAfterSend === 0) {
+          if (nowMsgCount > prevMsgCount || !hasInputReady()) {
             return {
               found: true,
               ok: true,
-              detail: `AI 定制招呼语已确认发送 (${methodUsed || 'direct'}, 字数:${countAfterInput})`
+              detail: `AI 定制招呼语已确认发送 (${methodUsed || 'direct'}, 字数:${countAfterInput >= 0 ? countAfterInput : text.length})`
             };
           }
           return {
@@ -800,25 +811,27 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             const r = el.getBoundingClientRect();
             return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0;
           };
-          // 1. 优先找顶部写着「消息」的抽屉标题栏，点它最左侧的 > 关闭按钮
-          const headers = Array.from(document.querySelectorAll('div, header')).filter((el) => {
+          // 1. 优先找顶部写着「消息」的抽屉标题栏，向上查找 2 层内最左侧的 > 关闭按钮
+          const headers = Array.from(document.querySelectorAll('div, header, span, p')).filter((el) => {
             if (!isVis(el)) return false;
             const r = el.getBoundingClientRect();
             const txt = (el.textContent || '').trim();
-            return txt === '消息' && r.top < 120 && r.left > window.innerWidth * 0.25 && r.height <= 68;
+            return txt === '消息' && r.top < 120 && r.left > window.innerWidth * 0.3 && r.height <= 64;
           });
           for (const h of headers) {
-            const bar = h.parentElement;
-            if (!bar) continue;
-            const bRect = bar.getBoundingClientRect();
-            const closeBtn = Array.from(bar.querySelectorAll('button, span, i, svg, div')).find((el) => {
-              if (el === h || el.contains(h) || !isVis(el)) return false;
-              const r = el.getBoundingClientRect();
-              return r.width >= 6 && r.width <= 54 && r.height >= 6 && r.height <= 54 && r.left - bRect.left < 60;
-            });
-            if (closeBtn) {
-              closeBtn.click();
-              return { closed: true, by: 'drawer-header-arrow' };
+            let bar = h.parentElement;
+            for (let up = 0; bar && up < 3; up++, bar = bar.parentElement) {
+              const bRect = bar.getBoundingClientRect();
+              if (bRect.height > 80 || bRect.width < 300) continue;
+              const closeBtn = Array.from(bar.querySelectorAll('button, span, i, svg, div')).find((el) => {
+                if (el === h || el.contains(h) || !isVis(el)) return false;
+                const r = el.getBoundingClientRect();
+                return r.width >= 6 && r.width <= 54 && r.height >= 6 && r.height <= 54 && r.left - bRect.left < 64;
+              });
+              if (closeBtn) {
+                closeBtn.click();
+                return { closed: true, by: 'drawer-header-arrow' };
+              }
             }
           }
           // 2. 兜底：点击覆盖左侧的半透明遮罩
