@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.2.3 (2026-12-08)
+- 修复空编辑器写入前执行 `selectAll + delete` 破坏 FishEditor 内部零宽锚点导致 `paste`/`beforeinput` 失效的问题。
+- 扩展 React Fiber & Vue 实例方法探测，并新增 `compositionstart/update/end` 输入法合成事件通道与完整诊断信息输出。
+
 ## v2.2.2 (2026-12-08)
 - 修复聊天抽屉字数统计 `0/300` 读取范围过窄返回 `-1` 导致已写入的 AI 招呼语被后续兜底清空的 Bug（改为从 `.fb-chat-editor` 读取，写入成功立即发送）。
 - 扩大右侧「消息」抽屉左上角 `>` 关闭按钮的定位层级，提高自动收起成功率。

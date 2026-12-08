@@ -620,18 +620,29 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             return (editor.innerText || '').trim().length >= Math.min(6, text.length) && !sendBtn.disabled;
           };
 
-          const focusEnd = () => {
+          const focusEditorCaret = () => {
             editor.focus();
-            const p = editor.querySelector('p[data-fish-node="element"]') || editor;
+            // 定位到 FishEditor/Slate 最深层的可编辑文本/零宽节点，绝不破坏其内部 DOM 结构
+            const leaf =
+              editor.querySelector('[data-fish-string], [data-slate-string], [data-fish-leaf], [data-slate-leaf], p[data-fish-node="element"]') ||
+              editor;
             const sel = window.getSelection();
             const range = document.createRange();
-            range.selectNodeContents(p);
-            range.collapse(false);
+            if (leaf.firstChild && leaf.firstChild.nodeType === Node.TEXT_NODE) {
+              range.setStart(leaf.firstChild, leaf.firstChild.textContent.length);
+              range.collapse(true);
+            } else {
+              range.selectNodeContents(leaf);
+              range.collapse(false);
+            }
             sel?.removeAllRanges();
             sel?.addRange(range);
           };
 
-          const clearAll = async () => {
+          const clearIfDirty = async () => {
+            // 空编辑器（计数=0 且纯文本极短）严禁执行 selectAll+delete，避免破坏内部零宽锚点
+            const rawTxt = (editor.innerText || '').replace(/\u200b|\ufeff/g, '').trim();
+            if (readCount() <= 0 && rawTxt.length === 0) return;
             editor.focus();
             const sel = window.getSelection();
             const range = document.createRange();
@@ -644,71 +655,126 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
           const prevMsgCount = document.querySelectorAll('.chat-record-body .msg-wrap').length;
           let methodUsed = '';
+          const debugMethods = [];
 
-          // 通道 A：沿 React Fiber 查找 FishEditor / Slate 编辑器实例（带 insertText 方法）直接调用
+          // 通道 A：沿 React Fiber & Vue 实例深度查找 FishEditor / Slate 实例方法
           try {
-            const fiberKey = Object.keys(editor).find((k) => k.startsWith('__reactFiber$'));
-            let cur = fiberKey ? editor[fiberKey] : null;
-            let slateEditor = null;
-            for (let depth = 0; cur && depth < 25; depth++, cur = cur.return) {
-              const p = cur.memoizedProps || {};
-              const s = cur.memoizedState;
-              const candidates = [p.editor, p.fishEditor, p.value?.editor, cur.stateNode?.editor];
-              if (s && typeof s === 'object') {
-                let st = s;
-                for (let j = 0; st && j < 10; j++, st = st.next) {
-                  if (st.memoizedState && typeof st.memoizedState === 'object') {
-                    candidates.push(st.memoizedState, st.memoizedState.current, st.memoizedState.editor);
+            const inspectNodes = [editor, editorRoot, sendBtn];
+            const visited = new Set();
+            const methodNames = ['insertText', 'insertData', 'insertContent', 'insert', 'setContent', 'setValue', 'setText', 'pasteText'];
+
+            const tryObject = (obj, tag) => {
+              if (!obj || typeof obj !== 'object' || visited.has(obj)) return null;
+              visited.add(obj);
+              for (const fn of methodNames) {
+                if (typeof obj[fn] === 'function') {
+                  debugMethods.push(`${tag}.${fn}`);
+                  return { obj, fn };
+                }
+              }
+              return null;
+            };
+
+            let foundApi = null;
+            for (const node of inspectNodes) {
+              if (!node || foundApi) break;
+              // 1) DOM 自身挂载的属性
+              for (const k of Object.keys(node)) {
+                if (k.startsWith('__reactFiber$')) {
+                  let cur = node[k];
+                  for (let depth = 0; cur && depth < 30 && !foundApi; depth++, cur = cur.return) {
+                    const p = cur.memoizedProps || {};
+                    const probes = [
+                      [p.editor, 'props.editor'],
+                      [p.fishEditor, 'props.fishEditor'],
+                      [p.instance, 'props.instance'],
+                      [p.editorRef?.current, 'props.editorRef'],
+                      [cur.ref?.current, 'ref'],
+                      [cur.stateNode, 'stateNode'],
+                      [cur.stateNode?.editor, 'stateNode.editor']
+                    ];
+                    let st = cur.memoizedState;
+                    for (let j = 0; st && j < 14; j++, st = st.next) {
+                      if (st.memoizedState && typeof st.memoizedState === 'object') {
+                        probes.push(
+                          [st.memoizedState, 'state'],
+                          [st.memoizedState.current, 'state.current'],
+                          [st.memoizedState.editor, 'state.editor']
+                        );
+                      }
+                    }
+                    for (const [cand, tag] of probes) {
+                      foundApi = tryObject(cand, tag);
+                      if (foundApi) break;
+                    }
+                  }
+                } else if (k === '__vueParentComponent' || k === '__vue__') {
+                  let comp = node[k];
+                  for (let depth = 0; comp && depth < 15 && !foundApi; depth++, comp = comp.parent || comp.$parent) {
+                    const probes = [
+                      [comp.exposed, 'vue.exposed'],
+                      [comp.proxy, 'vue.proxy'],
+                      [comp.setupState, 'vue.setup'],
+                      [comp.setupState?.editor, 'vue.setup.editor'],
+                      [comp.setupState?.editorRef?.value, 'vue.editorRef']
+                    ];
+                    for (const [cand, tag] of probes) {
+                      foundApi = tryObject(cand, tag);
+                      if (foundApi) break;
+                    }
                   }
                 }
               }
-              slateEditor = candidates.find(
-                (c) => c && typeof c === 'object' && typeof c.insertText === 'function'
-              );
-              if (slateEditor) break;
             }
-            if (slateEditor) {
-              focusEnd();
-              slateEditor.insertText(text);
-              await sleep(280);
-              if (hasInputReady()) methodUsed = 'fiber.insertText';
+
+            if (foundApi) {
+              focusEditorCaret();
+              if (foundApi.fn === 'insertData') {
+                const dt = new DataTransfer();
+                dt.setData('text/plain', text);
+                foundApi.obj.insertData(dt);
+              } else {
+                foundApi.obj[foundApi.fn](text);
+              }
+              await sleep(300);
+              if (hasInputReady()) methodUsed = `api.${foundApi.fn}`;
             }
           } catch (_) {}
 
-          // 通道 B：MAIN world 原生 ClipboardEvent('paste')（不被隔离世界剥离 clipboardData）
+          // 通道 B：保持空编辑器原始锚点，直接派发 MAIN world 原生 ClipboardEvent('paste')
           if (!hasInputReady()) {
             try {
-              await clearAll();
-              focusEnd();
+              await clearIfDirty();
+              focusEditorCaret();
               const dt = new DataTransfer();
               dt.setData('text/plain', text);
-              const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
-              editor.dispatchEvent(ev);
-              // 若 React 绑了 onPaste 但未响应原生事件，尝试直接调用 React props.onPaste
+              editor.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+              await sleep(260);
               if (!hasInputReady()) {
                 const propsKey = Object.keys(editor).find((k) => k.startsWith('__reactProps$'));
                 const rProps = propsKey ? editor[propsKey] : null;
                 if (typeof rProps?.onPaste === 'function') {
                   rProps.onPaste({
                     clipboardData: dt,
+                    nativeEvent: { clipboardData: dt },
                     preventDefault() {},
                     stopPropagation() {},
                     target: editor,
                     currentTarget: editor
                   });
+                  await sleep(260);
                 }
               }
-              await sleep(320);
               if (hasInputReady()) methodUsed = 'main.paste';
             } catch (_) {}
           }
 
-          // 通道 C：MAIN world InputEvent('beforeinput', insertFromPaste / insertText)
+          // 通道 C：MAIN world InputEvent('beforeinput')（不破坏空锚点）
           if (!hasInputReady()) {
             for (const inputType of ['insertFromPaste', 'insertText']) {
               try {
-                await clearAll();
-                focusEnd();
+                await clearIfDirty();
+                focusEditorCaret();
                 const dt = new DataTransfer();
                 dt.setData('text/plain', text);
                 editor.dispatchEvent(
@@ -729,22 +795,33 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             }
           }
 
-          // 通道 D：兜底 execCommand + input
+          // 通道 D：模拟中文输入法合成事件 compositionstart -> insertText -> compositionend -> input
           if (!hasInputReady()) {
-            await clearAll();
-            focusEnd();
-            document.execCommand('insertText', false, text);
-            editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
-            await sleep(260);
-            if (hasInputReady()) methodUsed = 'main.execCommand';
+            try {
+              await clearIfDirty();
+              focusEditorCaret();
+              editor.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
+              document.execCommand('insertText', false, text);
+              editor.dispatchEvent(new CompositionEvent('compositionupdate', { bubbles: true, data: text }));
+              editor.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: text }));
+              editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromComposition', data: text }));
+              await sleep(300);
+              if (hasInputReady()) methodUsed = 'main.composition';
+            } catch (_) {}
           }
 
           const countAfterInput = readCount();
           if (!hasInputReady()) {
+            const edKeys = Object.keys(editor).filter((k) => k.startsWith('__')).slice(0, 4).join(',');
+            const rootKeys = Object.keys(editorRoot).filter((k) => k.startsWith('__')).slice(0, 4).join(',');
+            const propsKey = Object.keys(editor).find((k) => k.startsWith('__reactProps$'));
+            const rHandlers = propsKey
+              ? Object.keys(editor[propsKey] || {}).filter((k) => k.startsWith('on')).slice(0, 10).join(',')
+              : '';
             return {
               found: true,
               ok: false,
-              detail: `主世界注入后仍未激活发送 (计数=${countAfterInput}, btnDisabled=${Boolean(sendBtn.disabled)}, textLen=${(editor.innerText || '').trim().length})`
+              detail: `仍未激活发送(计数=${countAfterInput}, textLen=${(editor.innerText || '').trim().length}, keys=[${edKeys}|${rootKeys}], handlers=[${rHandlers}], apis=[${debugMethods.slice(0, 5).join(',')}])`
             };
           }
 
