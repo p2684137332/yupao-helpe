@@ -196,6 +196,7 @@ interface aiFiltering {
   };
 
   const AI_PRESETS = {
+    zhipu_coding: { baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4', model: 'glm-4.5-air' },
     zhipu: { baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash' },
     deepseek: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
     siliconflow: { baseUrl: 'https://api.siliconflow.cn/v1', model: 'Qwen/Qwen2.5-72B-Instruct' },
@@ -1986,7 +1987,7 @@ interface aiFiltering {
           <div class="yp-header-left">
             <span class="yp-logo-dot" id="yp-logo-dot"></span>
             <span class="yp-title">鱼泡AI求职助手</span>
-            <span class="yp-badge-ver">v2.1.2</span>
+            <span class="yp-badge-ver">v2.1.3</span>
           </div>
           <div class="yp-header-actions">
             <button class="yp-icon-btn" id="yp-collapse-btn" title="收起为悬浮球">—</button>
@@ -2158,6 +2159,7 @@ interface aiFiltering {
                 <label class="yp-label">模型预设</label>
                 <select class="yp-select" id="yp-ai-preset">
                   <option value="">选择服务商...</option>
+                  <option value="zhipu_coding">智谱 GLM Coding Plan</option>
                   <option value="zhipu">智谱 GLM (免费 glm-4-flash)</option>
                   <option value="deepseek">DeepSeek</option>
                   <option value="siliconflow">硅基流动 SiliconFlow</option>

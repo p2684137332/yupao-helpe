@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.1.3 (2026-12-08)
+- 优化智谱 GLM（含 GLM Coding Plan）响应速度：请求时自动附带 `thinking: { type: "disabled" }` 关闭多余深度思考以提速 3~5 倍，若遇不支持关闭思考的模型返回 400 则自动降级重试。
+- 模型预设新增 **智谱 GLM Coding Plan**（`https://open.bigmodel.cn/api/coding/paas/v4`）。
+
 ## v2.1.2 (2026-12-08)
 - AI 模型预设新增 **智谱 GLM（免费 `glm-4-flash`）**，一键填充 `https://open.bigmodel.cn/api/paas/v4` 与 `glm-4-flash`。
 - 自动对传入 AI 的超长岗位描述（`jobDescription`）做 1500 字截断，进一步降低 Token 消耗。

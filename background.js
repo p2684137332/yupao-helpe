@@ -39,7 +39,7 @@ function extractJsonObject(rawText) {
   }
 }
 
-async function callOpenAICompatible({ baseUrl, apiKey, model, messages, temperature = 0.25 }) {
+async function callOpenAICompatible({ baseUrl, apiKey, model, messages, temperature = 0.25, disableThinking = true }) {
   const endpoint = buildChatCompletionsUrl(baseUrl);
   if (!endpoint) throw new Error('API Base URL 不能为空');
   if (!model) throw new Error('模型名称不能为空');
@@ -49,35 +49,49 @@ async function callOpenAICompatible({ baseUrl, apiKey, model, messages, temperat
     headers['Authorization'] = `Bearer ${String(apiKey).trim()}`;
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 45000);
-  try {
-    const resp = await fetch(endpoint, {
-      method: 'POST',
-      headers,
-      signal: controller.signal,
-      body: JSON.stringify({
-        model: String(model).trim(),
-        messages,
-        temperature
-      })
-    });
-    const text = await resp.text();
-    if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status}: ${text.slice(0, 180)}`);
+  const isZhipu = /bigmodel\.cn/i.test(endpoint);
+  const sendRequest = async (withThinkingDisabled) => {
+    const body = {
+      model: String(model).trim(),
+      messages,
+      temperature
+    };
+    if (withThinkingDisabled) {
+      body.thinking = { type: 'disabled' };
     }
-    let data;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 45000);
     try {
-      data = JSON.parse(text);
-    } catch (_) {
-      throw new Error(`返回非 JSON: ${text.slice(0, 160)}`);
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        signal: controller.signal,
+        body: JSON.stringify(body)
+      });
+      const text = await resp.text();
+      return { ok: resp.ok, status: resp.status, text };
+    } finally {
+      clearTimeout(timer);
     }
-    const content = data?.choices?.[0]?.message?.content;
-    if (!content) throw new Error('模型返回内容为空');
-    return String(content);
-  } finally {
-    clearTimeout(timer);
+  };
+
+  let res = await sendRequest(Boolean(isZhipu && disableThinking));
+  // 若该模型不支持关闭思考（返回 400），自动去掉 thinking 字段无缝重试
+  if (!res.ok && res.status === 400 && isZhipu && disableThinking) {
+    res = await sendRequest(false);
   }
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}: ${res.text.slice(0, 180)}`);
+  }
+  let data;
+  try {
+    data = JSON.parse(res.text);
+  } catch (_) {
+    throw new Error(`返回非 JSON: ${res.text.slice(0, 160)}`);
+  }
+  const content = data?.choices?.[0]?.message?.content;
+  if (!content) throw new Error('模型返回内容为空');
+  return String(content);
 }
 
 // ==================== 飞书多维表格开放平台 API ====================
