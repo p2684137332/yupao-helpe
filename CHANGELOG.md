@@ -1,5 +1,8 @@
 # Changelog
 
+## v2.1.8 (2026-12-08)
+- 强化鱼泡 FishEditor 聊天框输入与发送逻辑：依次尝试 `paste`、`beforeinput(insertFromPaste)`、`beforeinput(insertText)`、`execCommand`，支持 `Enter` 键发送兜底并校验消息是否真实上屏。
+
 ## v2.1.7 (2026-12-08)
 - 修复鱼泡页内「消息」抽屉富文本编辑器输入后字数仍停留在 `0/300` 导致发送按钮未激活的问题：改为优先触发原生 `paste` / `beforeinput` 事件并校验字数状态。
 - 新增页内「消息」抽屉自动关闭逻辑，发完招呼语或点完「免费聊」后自动收起抽屉，不遮挡右侧岗位详情。

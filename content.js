@@ -1243,31 +1243,65 @@ interface aiFiltering {
     const sendBtn = document.querySelector('.fb-chat-footer button.btn-send');
     if (!editor || !sendBtn) return { ok: false, detail: '未找到聊天输入框或发送按钮' };
 
-    editor.focus();
-    await sleep(160);
+    const focusAtEnd = () => {
+      editor.focus();
+      const targetNode = editor.querySelector('p[data-fish-node="element"]') || editor;
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(targetNode);
+      range.collapse(false);
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+    };
 
-    // 清空已有草稿
-    const sel = window.getSelection();
-    const range = document.createRange();
-    range.selectNodeContents(editor);
-    sel?.removeAllRanges();
-    sel?.addRange(range);
-    document.execCommand('delete', false, null);
-    await sleep(100);
+    const clearEditor = async () => {
+      editor.focus();
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(editor);
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+      document.execCommand('delete', false, null);
+      await sleep(100);
+    };
 
-    // 方式 1（优先）：派发原生 ClipboardEvent('paste')，Slate/FishEditor 会同步内部 State 并刷新 0/300 计数
+    const prevMsgCount = document.querySelectorAll('.chat-record-body .msg-wrap').length;
+    await clearEditor();
+
+    // 方式 1：ClipboardEvent('paste') —— FishEditor/Slate 原生粘贴通道
     try {
+      focusAtEnd();
       const dt = new DataTransfer();
       dt.setData('text/plain', text);
-      const pasteEvt = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
-      editor.dispatchEvent(pasteEvt);
+      editor.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
       await sleep(320);
     } catch (_) {}
 
-    // 方式 2（兜底）：若字数仍为 0，触发 beforeinput(insertText) + input
+    // 方式 2：InputEvent('beforeinput', insertFromPaste) —— Slate 现代浏览器主通道
     if (!isFishEditorReadyToSend(sendBtn)) {
       try {
-        editor.focus();
+        await clearEditor();
+        focusAtEnd();
+        const dt = new DataTransfer();
+        dt.setData('text/plain', text);
+        editor.dispatchEvent(
+          new InputEvent('beforeinput', {
+            bubbles: true,
+            cancelable: true,
+            inputType: 'insertFromPaste',
+            data: text,
+            dataTransfer: dt
+          })
+        );
+        await sleep(300);
+      } catch (_) {}
+    }
+
+    // 方式 3：InputEvent('beforeinput', insertText)
+    if (!isFishEditorReadyToSend(sendBtn)) {
+      try {
+        await clearEditor();
+        focusAtEnd();
         editor.dispatchEvent(
           new InputEvent('beforeinput', {
             bubbles: true,
@@ -1276,25 +1310,42 @@ interface aiFiltering {
             data: text
           })
         );
-        await sleep(250);
+        await sleep(280);
       } catch (_) {}
     }
 
-    // 方式 3（最后兜底）：execCommand insertText
+    // 方式 4：execCommand('insertText') + input
     if (!isFishEditorReadyToSend(sendBtn)) {
-      editor.focus();
+      await clearEditor();
+      focusAtEnd();
       document.execCommand('insertText', false, text);
       editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
       await sleep(280);
     }
 
     if (!isFishEditorReadyToSend(sendBtn)) {
-      return { ok: false, detail: '文字已填入但编辑器字数仍为 0/300，发送按钮未激活' };
+      return { ok: false, detail: '文字未能激活 FishEditor 字数状态(仍为0/300)，已停止点击发送' };
     }
 
+    // 优先点击「发送」按钮，若未清空则用 Enter 键兜底发送
     sendBtn.click();
     await sleep(650);
-    return { ok: true, detail: 'AI 定制招呼语已发送' };
+
+    const stillHasText = isFishEditorReadyToSend(sendBtn);
+    if (stillHasText) {
+      editor.focus();
+      editor.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true })
+      );
+      await sleep(650);
+    }
+
+    const nowMsgCount = document.querySelectorAll('.chat-record-body .msg-wrap').length;
+    const cleared = !isFishEditorReadyToSend(sendBtn);
+    if (nowMsgCount > prevMsgCount || cleared) {
+      return { ok: true, detail: 'AI 定制招呼语已确认发送' };
+    }
+    return { ok: false, detail: '已点击发送但未检测到消息上屏，请检查聊天窗口' };
   }
 
   // 自动关闭鱼泡页面右侧滑出的「消息」抽屉（点击左上角 > 关闭按钮）
