@@ -2350,6 +2350,11 @@ interface aiFiltering {
               <label class="yp-check-row"><input type="checkbox" id="yp-notification" /><span>完成桌面通知</span></label>
             </div>
             <label class="yp-check-row"><input type="checkbox" id="yp-auto-close-chat" /><span>AI发完招呼语自动关闭新开聊天页</span></label>
+
+            <div style="display:flex;align-items:center;gap:8px;margin-top:8px;">
+              <button type="button" class="yp-btn yp-btn-primary" id="yp-filter-save-btn" style="height:30px;font-size:12px;flex:none;padding:0 14px;">保存筛选配置</button>
+              <span id="yp-filter-save-status" style="font-size:11.5px;color:#64748b;"></span>
+            </div>
           </div>
 
           <!-- AI设置页 -->
@@ -2567,6 +2572,8 @@ interface aiFiltering {
       useCache: $('yp-use-cache'),
       notification: $('yp-notification'),
       autoCloseChatTab: $('yp-auto-close-chat'),
+      filterSaveBtn: $('yp-filter-save-btn'),
+      filterSaveStatus: $('yp-filter-save-status'),
       aiPreset: $('yp-ai-preset'),
       aiModel: $('yp-ai-model'),
       aiBaseUrl: $('yp-ai-base-url'),
@@ -2852,6 +2859,14 @@ interface aiFiltering {
       }
     });
 
+    state.ui.filterSaveBtn.addEventListener('click', () => {
+      readConfigFromUI();
+      saveConfig();
+      state.ui.filterSaveStatus.style.color = '#059669';
+      state.ui.filterSaveStatus.textContent = `已保存 (${nowTimeStr()})`;
+      addLog('info', '已保存筛选规则配置');
+    });
+
     state.ui.aiSaveBtn.addEventListener('click', () => {
       readConfigFromUI();
       saveConfig();
@@ -2895,6 +2910,10 @@ interface aiFiltering {
       inputSaveTimer = setTimeout(() => {
         readConfigFromUI();
         saveConfig();
+        if (state.ui?.filterSaveStatus) {
+          state.ui.filterSaveStatus.style.color = '#059669';
+          state.ui.filterSaveStatus.textContent = `已自动保存 (${nowTimeStr()})`;
+        }
       }, 260);
     };
     root.querySelectorAll('input, select, textarea').forEach((el) => {
