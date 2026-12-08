@@ -2516,11 +2516,13 @@ interface aiFiltering {
           <div class="yp-tab-pane" data-pane="history">
             <div class="yp-field" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px;">
               <div style="font-weight:600;font-size:12px;color:#334155;margin-bottom:6px;">配置 JSON 导入 / 导出</div>
-              <textarea class="yp-textarea" id="yp-json-box" style="min-height:54px;font-family:Consolas,monospace;font-size:11px;" placeholder="粘贴 JSON 配置到此处，点击下方「导入JSON」即可一键同步规则与 Prompt..."></textarea>
-              <div style="display:flex;gap:6px;margin-top:6px;">
-                <button class="yp-btn yp-btn-ghost" id="yp-import-json-btn">导入JSON</button>
-                <button class="yp-btn yp-btn-ghost" id="yp-export-json-btn">导出JSON</button>
-                <button class="yp-btn yp-btn-ghost" id="yp-reset-cfg-btn">恢复默认</button>
+              <textarea class="yp-textarea" id="yp-json-box" style="min-height:54px;font-family:Consolas,monospace;font-size:11px;" placeholder="可直接点击「选文件导入」选择 .json 文件，或把 JSON 粘贴到此处点「粘贴导入」..."></textarea>
+              <input type="file" id="yp-json-file-input" accept=".json,application/json" style="display:none;" />
+              <div style="display:flex;gap:5px;margin-top:6px;flex-wrap:wrap;">
+                <button type="button" class="yp-btn yp-btn-primary" id="yp-import-file-btn" style="height:28px;font-size:12px;flex:none;padding:0 10px;">选文件导入</button>
+                <button type="button" class="yp-btn yp-btn-ghost" id="yp-import-json-btn">粘贴导入</button>
+                <button type="button" class="yp-btn yp-btn-ghost" id="yp-export-json-btn">下载JSON</button>
+                <button type="button" class="yp-btn yp-btn-ghost" id="yp-reset-cfg-btn">恢复默认</button>
               </div>
             </div>
 
@@ -2677,18 +2679,45 @@ interface aiFiltering {
       addLog('warn', '已清空本地历史与同公司/同HR去重记录');
     });
 
-    // 导入/导出 JSON 配置
-    $('yp-import-json-btn').addEventListener('click', () => {
+    // 导入/导出 JSON 配置（支持选择本地 .json 文件或文本框粘贴）
+    const applyImportedJsonText = (rawText, sourceLabel) => {
       try {
-        const raw = JSON.parse(state.ui.jsonBox.value.trim());
+        const clean = String(rawText || '').replace(/^\uFEFF/, '').trim();
+        if (!clean) throw new Error('内容为空');
+        const raw = JSON.parse(clean);
         mergeImportedConfigJson(raw);
         saveConfig();
         applyConfigToUI();
-        showAlert('info', '已成功导入 JSON 配置（筛选规则、薪资、去重与 AI Prompt 已同步）！');
-        addLog('success', '成功导入 JSON 配置');
+        showAlert('info', `已通过${sourceLabel}成功导入配置（筛选规则、薪资、去重与 AI Prompt 已同步）！`);
+        addLog('success', `成功导入 JSON 配置（${sourceLabel}）`);
       } catch (e) {
         showAlert('warn', `JSON 解析失败：${e.message}`);
       }
+    };
+
+    const jsonFileInput = $('yp-json-file-input');
+    $('yp-import-file-btn').addEventListener('click', () => {
+      jsonFileInput.value = '';
+      jsonFileInput.click();
+    });
+
+    jsonFileInput.addEventListener('change', () => {
+      const file = jsonFileInput.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const content = String(reader.result || '');
+        state.ui.jsonBox.value = content;
+        applyImportedJsonText(content, `文件 ${file.name}`);
+      };
+      reader.onerror = () => {
+        showAlert('warn', '读取所选 JSON 文件失败');
+      };
+      reader.readAsText(file, 'utf-8');
+    });
+
+    $('yp-import-json-btn').addEventListener('click', () => {
+      applyImportedJsonText(state.ui.jsonBox.value, '文本框粘贴');
     });
 
     $('yp-export-json-btn').addEventListener('click', () => {
@@ -2697,7 +2726,14 @@ interface aiFiltering {
       const jsonStr = JSON.stringify(state.config, null, 2);
       state.ui.jsonBox.value = jsonStr;
       navigator.clipboard?.writeText(jsonStr).catch(() => {});
-      showAlert('info', '当前配置 JSON 已填入上方文本框并尝试复制到剪贴板。');
+      const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `yupao-ai-config_${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showAlert('info', '已下载配置文件 JSON，并同时复制到剪贴板。');
     });
 
     $('yp-reset-cfg-btn').addEventListener('click', () => {
@@ -2882,7 +2918,7 @@ interface aiFiltering {
       }, 260);
     };
     root.querySelectorAll('input, select, textarea').forEach((el) => {
-      if (el.id === 'yp-json-box' || el.id === 'yp-area-preset' || el.id === 'yp-ai-preset') return;
+      if (el.id === 'yp-json-box' || el.id === 'yp-json-file-input' || el.id === 'yp-area-preset' || el.id === 'yp-ai-preset') return;
       el.addEventListener('input', scheduleAutoSave);
       el.addEventListener('change', () => {
         clearTimeout(inputSaveTimer);

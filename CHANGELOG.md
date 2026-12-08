@@ -1,5 +1,8 @@
 # Changelog
 
+## v2.1.9 (2026-12-08)
+- 配置 JSON 导入新增 **「选文件导入」**（直接选择本地 `.json` 文件一键导入，无需手动打开复制）与 **「下载JSON」** 文件导出功能。
+
 ## v2.1.8 (2026-12-08)
 - 强化鱼泡 FishEditor 聊天框输入与发送逻辑：依次尝试 `paste`、`beforeinput(insertFromPaste)`、`beforeinput(insertText)`、`execCommand`，支持 `Enter` 键发送兜底并校验消息是否真实上屏。
 
