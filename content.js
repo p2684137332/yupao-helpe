@@ -5,6 +5,8 @@
   if (window.__YP_AUTO_APPLY_LOADED__) return;
   window.__YP_AUTO_APPLY_LOADED__ = true;
 
+  const EXT_VERSION = chrome.runtime.getManifest?.().version || '2.1.4';
+
   const STORAGE_KEYS = {
     CONFIG: 'yp_ai_helper_config_v2',
     APPLIED: 'yp_applied_map',
@@ -172,6 +174,7 @@ interface aiFiltering {
     aiBaseUrl: 'https://api.deepseek.com/v1',
     aiApiKey: '',
     aiModel: 'deepseek-chat',
+    aiDisableThinking: true,
     aiFiltering: {
       enable: false,
       score: 10,
@@ -1088,6 +1091,7 @@ interface aiFiltering {
           baseUrl: state.config.aiBaseUrl,
           apiKey: state.config.aiApiKey,
           model: state.config.aiModel,
+          disableThinking: state.config.aiDisableThinking !== false,
           messages
         },
         (resp) => {
@@ -1110,6 +1114,7 @@ interface aiFiltering {
           baseUrl: state.config.aiBaseUrl,
           apiKey: state.config.aiApiKey,
           model: state.config.aiModel,
+          disableThinking: state.config.aiDisableThinking !== false,
           messages
         },
         (resp) => {
@@ -1518,7 +1523,7 @@ interface aiFiltering {
             setCardBadge(cardEl, 'skip', `${aiScoreTag}淘汰`);
             addLog(
               'skip',
-              `AI淘汰 [${detailInfo.jobName} | ${detailInfo.salary} | ${detailInfo.companyName}] -> 总分 ${aiRes.totalScore}(<${threshold}) | ${aiSummaryReason}`
+              `AI淘汰 [${detailInfo.jobName} | ${detailInfo.salary} | ${detailInfo.companyName}] (${aiRes.elapsedSec || '?'}s) -> 总分 ${aiRes.totalScore}(<${threshold}) | ${aiSummaryReason}`
             );
             enqueueFeishuRecord(detailInfo, {
               resultStatus: 'AI淘汰',
@@ -1534,7 +1539,7 @@ interface aiFiltering {
           }
           addLog(
             'info',
-            `AI通过 [${detailInfo.jobName}] -> 总分 ${aiRes.totalScore}(≥${threshold}) | ${aiSummaryReason}`
+            `AI通过 [${detailInfo.jobName}] (${aiRes.elapsedSec || '?'}s) -> 总分 ${aiRes.totalScore}(≥${threshold}) | ${aiSummaryReason}`
           );
         }
 
@@ -1546,7 +1551,7 @@ interface aiFiltering {
           const greetRes = await callAIGreeting(detailInfo);
           if (greetRes.ok) {
             aiGreetingText = greetRes.greeting;
-            addLog('info', `  └ AI招呼语：${aiGreetingText}`);
+            addLog('info', `  └ AI招呼语 (${greetRes.elapsedSec || '?'}s)：${aiGreetingText}`);
           } else {
             addLog('warn', `AI生成招呼语失败（将用默认流程）：${greetRes.error}`);
           }
@@ -1854,6 +1859,7 @@ interface aiFiltering {
       ([, p]) => p.baseUrl.replace(/\/+$/, '') === String(c.aiBaseUrl || '').trim().replace(/\/+$/, '')
     );
     u.aiPreset.value = matchedPreset ? matchedPreset[0] : '';
+    u.aiDisableThinking.checked = c.aiDisableThinking !== false;
     u.aiFilterEnable.checked = Boolean(c.aiFiltering?.enable);
     u.aiFilterScore.value = c.aiFiltering?.score ?? 10;
     u.aiFilterPromptSys.value = c.aiFiltering?.prompt?.find((p) => p.role === 'system')?.content || '';
@@ -1918,6 +1924,7 @@ interface aiFiltering {
     c.aiBaseUrl = u.aiBaseUrl.value.trim();
     c.aiApiKey = u.aiApiKey.value.trim();
     c.aiModel = u.aiModel.value.trim();
+    c.aiDisableThinking = u.aiDisableThinking.checked;
     c.aiFiltering.enable = u.aiFilterEnable.checked;
     c.aiFiltering.score = Number.isFinite(Number(u.aiFilterScore.value)) ? Number(u.aiFilterScore.value) : 10;
     const fSys = c.aiFiltering.prompt.find((p) => p.role === 'system');
@@ -1987,7 +1994,7 @@ interface aiFiltering {
           <div class="yp-header-left">
             <span class="yp-logo-dot" id="yp-logo-dot"></span>
             <span class="yp-title">鱼泡AI求职助手</span>
-            <span class="yp-badge-ver">v2.1.3</span>
+            <span class="yp-badge-ver">v${EXT_VERSION}</span>
           </div>
           <div class="yp-header-actions">
             <button class="yp-icon-btn" id="yp-collapse-btn" title="收起为悬浮球">—</button>
@@ -2185,6 +2192,11 @@ interface aiFiltering {
               <input class="yp-input" type="password" id="yp-ai-api-key" placeholder="sk-..." />
             </div>
 
+            <label class="yp-check-row">
+              <input type="checkbox" id="yp-ai-disable-thinking" />
+              <span>关闭深度思考加速（智谱 GLM 推荐，可提速 3~5 倍）</span>
+            </label>
+
             <div style="display:flex;align-items:center;gap:6px;margin-bottom:10px;flex-wrap:wrap;">
               <button type="button" class="yp-btn yp-btn-primary" id="yp-ai-save-btn" style="height:28px;font-size:12px;flex:none;padding:0 12px;">保存 AI 配置</button>
               <button type="button" class="yp-btn yp-btn-ghost" id="yp-ai-test-btn">测试 AI 连通性</button>
@@ -2364,6 +2376,7 @@ interface aiFiltering {
       aiModel: $('yp-ai-model'),
       aiBaseUrl: $('yp-ai-base-url'),
       aiApiKey: $('yp-ai-api-key'),
+      aiDisableThinking: $('yp-ai-disable-thinking'),
       aiSaveBtn: $('yp-ai-save-btn'),
       aiTestBtn: $('yp-ai-test-btn'),
       aiTestStatus: $('yp-ai-test-status'),
@@ -2629,7 +2642,8 @@ interface aiFiltering {
           type: 'AI_TEST_CONNECTION',
           baseUrl: state.config.aiBaseUrl,
           apiKey: state.config.aiApiKey,
-          model: state.config.aiModel
+          model: state.config.aiModel,
+          disableThinking: state.config.aiDisableThinking !== false
         },
         (resp) => {
           state.ui.aiTestBtn.disabled = false;
@@ -2638,7 +2652,7 @@ interface aiFiltering {
             state.ui.aiTestStatus.textContent = `失败：${chrome.runtime.lastError?.message || resp?.error || '未知错误'}`;
           } else {
             state.ui.aiTestStatus.style.color = '#059669';
-            state.ui.aiTestStatus.textContent = `连接成功 (${resp.reply})`;
+            state.ui.aiTestStatus.textContent = `连接成功 (${resp.reply} · ${resp.elapsedSec || '?'}s)`;
           }
         }
       );
@@ -2666,7 +2680,7 @@ interface aiFiltering {
     applyConfigToUI();
     renderHistory();
     updateUIStatus();
-    addLog('info', '鱼泡AI求职助手 v2.1 已就绪。支持多维规则筛选、AI打分与招呼语、以及飞书多维表格自动同步；建议先勾选“仅试跑筛选”测试！');
+    addLog('info', `鱼泡AI求职助手 v${EXT_VERSION} 已就绪。支持多维规则筛选、AI打分与招呼语、以及飞书多维表格自动同步；建议先勾选“仅试跑筛选”测试！`);
   }
 
   // ==================== 启动入口 ====================

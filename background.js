@@ -60,7 +60,7 @@ async function callOpenAICompatible({ baseUrl, apiKey, model, messages, temperat
       body.thinking = { type: 'disabled' };
     }
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 45000);
+    const timer = setTimeout(() => controller.abort('TIMEOUT'), 90000);
     try {
       const resp = await fetch(endpoint, {
         method: 'POST',
@@ -70,6 +70,11 @@ async function callOpenAICompatible({ baseUrl, apiKey, model, messages, temperat
       });
       const text = await resp.text();
       return { ok: resp.ok, status: resp.status, text };
+    } catch (err) {
+      if (controller.signal.aborted) {
+        throw new Error('AI 请求超时（超过 90 秒无响应，建议换更快模型如 glm-4.5-air / glm-4-flash 或检查模型名）');
+      }
+      throw err;
     } finally {
       clearTimeout(timer);
     }
@@ -295,27 +300,33 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || !msg.type) return;
 
   if (msg.type === 'AI_TEST_CONNECTION') {
+    const t0 = Date.now();
     callOpenAICompatible({
       baseUrl: msg.baseUrl,
       apiKey: msg.apiKey,
       model: msg.model,
+      disableThinking: msg.disableThinking !== false,
       messages: [
         { role: 'system', content: '你是连接测试助手，请只回复 OK。' },
         { role: 'user', content: 'ping' }
       ],
       temperature: 0
     })
-      .then((content) => sendResponse({ ok: true, reply: stripThink(content).slice(0, 60) }))
+      .then((content) =>
+        sendResponse({ ok: true, reply: stripThink(content).slice(0, 60), elapsedSec: ((Date.now() - t0) / 1000).toFixed(1) })
+      )
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
   }
 
   // AI 加减分筛选：返回 { positive: [{reason, score}], negative: [{reason, score}] }
   if (msg.type === 'AI_FILTER_JOB') {
+    const t0 = Date.now();
     callOpenAICompatible({
       baseUrl: msg.baseUrl,
       apiKey: msg.apiKey,
       model: msg.model,
+      disableThinking: msg.disableThinking !== false,
       messages: msg.messages,
       temperature: 0.2
     })
@@ -336,7 +347,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           posSum,
           negSum,
           positive,
-          negative
+          negative,
+          elapsedSec: ((Date.now() - t0) / 1000).toFixed(1)
         });
       })
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
@@ -345,10 +357,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   // AI 纯文本打招呼语生成
   if (msg.type === 'AI_GENERATE_GREETING') {
+    const t0 = Date.now();
     callOpenAICompatible({
       baseUrl: msg.baseUrl,
       apiKey: msg.apiKey,
       model: msg.model,
+      disableThinking: msg.disableThinking !== false,
       messages: msg.messages,
       temperature: 0.55
     })
@@ -363,7 +377,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: false, error: 'AI 生成招呼语为空' });
           return;
         }
-        sendResponse({ ok: true, greeting });
+        sendResponse({ ok: true, greeting, elapsedSec: ((Date.now() - t0) / 1000).toFixed(1) });
       })
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
