@@ -1,0 +1,18 @@
+# 个人隐私配置与本地密钥（严禁提交到公开仓库）
+*.local.json
+my-config*.json
+.env
+.env.*
+
+# 打包产物与签名私钥
+*.zip
+*.crx
+*.pem
+
+# 系统与编辑器临时文件
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+node_modules/

@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>鱼泡AI求职助手</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      width: 310px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: #f8fafc;
+      color: #0f172a;
+      font-size: 13px;
+    }
+    .header {
+      background: linear-gradient(135deg, #007bff 0%, #0055cc 100%);
+      color: #fff;
+      padding: 14px 16px;
+    }
+    .header h1 { font-size: 15px; font-weight: 700; }
+    .header p { font-size: 11px; opacity: 0.88; margin-top: 3px; }
+    .content { padding: 14px 16px; }
+    .card {
+      background: #fff;
+      border: 1px solid #e2e8f0;
+      border-radius: 10px;
+      padding: 12px;
+      margin-bottom: 12px;
+    }
+    .stat-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .stat-label { color: #64748b; font-size: 12px; }
+    .stat-val { font-size: 20px; font-weight: 700; color: #007bff; }
+    .quick-search {
+      display: flex;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    .quick-search input {
+      flex: 1;
+      border: 1px solid #cbd5e1;
+      border-radius: 7px;
+      padding: 6px 8px;
+      font-size: 12px;
+      outline: none;
+    }
+    .quick-search input:focus { border-color: #007bff; }
+    .btn {
+      width: 100%;
+      border: none;
+      border-radius: 8px;
+      padding: 9px 12px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s;
+    }
+    .btn-primary { background: #007bff; color: #fff; }
+    .btn-primary:hover { background: #0066d6; }
+    .btn-sm { width: auto; padding: 6px 12px; font-size: 12px; }
+    .btn-secondary {
+      background: #e2e8f0;
+      color: #334155;
+      margin-top: 8px;
+    }
+    .btn-secondary:hover { background: #cbd5e1; }
+    .tips {
+      font-size: 11.5px;
+      color: #64748b;
+      line-height: 1.55;
+    }
+    .tips b { color: #334155; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1>鱼泡AI求职助手</h1>
+    <p>打开鱼泡岗位搜索页/职位页即可使用右侧悬浮面板</p>
+  </div>
+  <div class="content">
+    <div class="card">
+      <div class="stat-row">
+        <span class="stat-label">本地累计已自动投递岗位</span>
+        <span class="stat-val" id="total-count">0</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="font-weight:600;font-size:12px;color:#334155;">快速打开鱼泡直聘</div>
+      <div class="quick-search">
+        <input id="kw-input" type="text" placeholder="输入岗位关键词（如：前端、测试）" />
+        <button class="btn btn-primary btn-sm" id="go-search-btn">前往</button>
+      </div>
+      <button class="btn btn-secondary" id="go-list-btn">打开鱼泡直聘首页 / 职位列表</button>
+    </div>
+
+    <div class="tips">
+      <b>使用提示：</b><br/>
+      1. 请确保已在浏览器中登录 <b>www.yupao.com</b>。<br/>
+      2. 打开列表页后，右侧会自动出现悬浮控制台。<br/>
+      3. 首次使用建议先勾选<b>「仅试跑筛选」</b>验证命中效果，再取消勾选开始真实自动投递。
+    </div>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>
