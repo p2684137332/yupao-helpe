@@ -497,34 +497,52 @@ interface aiFiltering {
   // ==================== 存储读写 ====================
   function loadStorage() {
     return new Promise((resolve) => {
-      chrome.storage.local.get(
-        [
-          STORAGE_KEYS.CONFIG,
-          STORAGE_KEYS.APPLIED,
-          STORAGE_KEYS.COMPANY_MAP,
-          STORAGE_KEYS.HR_MAP,
-          STORAGE_KEYS.CACHE_MAP,
-          STORAGE_KEYS.FEISHU_QUEUE,
-          STORAGE_KEYS.FEISHU_SYNCED
-        ],
-        (res) => {
-          if (res[STORAGE_KEYS.CONFIG]) {
-            const loaded = res[STORAGE_KEYS.CONFIG];
-            state.config = {
-              ...structuredClone(DEFAULT_CONFIG),
-              ...loaded,
-              feishu: { ...structuredClone(DEFAULT_CONFIG.feishu), ...(loaded.feishu || {}) }
-            };
+      chrome.storage.local.get(null, (res) => {
+        let loaded = res[STORAGE_KEYS.CONFIG];
+        let migrated = false;
+        // 若当前配置不存在或尚未填 API Key，自动从任意旧版本 yp_*config* 存储 Key 迁移恢复
+        const legacyKeys = Object.keys(res || {}).filter(
+          (k) => k !== STORAGE_KEYS.CONFIG && /^yp_.*config/i.test(k) && res[k] && typeof res[k] === 'object'
+        );
+        for (const oldKey of legacyKeys) {
+          const oldCfg = res[oldKey];
+          if (!loaded) {
+            loaded = oldCfg;
+            migrated = true;
+            break;
           }
-          state.appliedMap = res[STORAGE_KEYS.APPLIED] || {};
-          state.companyMap = res[STORAGE_KEYS.COMPANY_MAP] || {};
-          state.hrMap = res[STORAGE_KEYS.HR_MAP] || {};
-          state.cacheMap = res[STORAGE_KEYS.CACHE_MAP] || {};
-          state.feishuQueue = Array.isArray(res[STORAGE_KEYS.FEISHU_QUEUE]) ? res[STORAGE_KEYS.FEISHU_QUEUE] : [];
-          state.feishuSyncedMap = res[STORAGE_KEYS.FEISHU_SYNCED] || {};
-          resolve();
+          if (!loaded.aiApiKey && oldCfg.aiApiKey) {
+            loaded = {
+              ...oldCfg,
+              ...loaded,
+              aiBaseUrl: loaded.aiBaseUrl || oldCfg.aiBaseUrl,
+              aiApiKey: oldCfg.aiApiKey,
+              aiModel: loaded.aiModel || oldCfg.aiModel
+            };
+            migrated = true;
+            break;
+          }
         }
-      );
+        if (loaded) {
+          state.config = {
+            ...structuredClone(DEFAULT_CONFIG),
+            ...loaded,
+            aiFiltering: { ...structuredClone(DEFAULT_CONFIG.aiFiltering), ...(loaded.aiFiltering || {}) },
+            aiGreeting: { ...structuredClone(DEFAULT_CONFIG.aiGreeting), ...(loaded.aiGreeting || {}) },
+            feishu: { ...structuredClone(DEFAULT_CONFIG.feishu), ...(loaded.feishu || {}) }
+          };
+          if (migrated) {
+            chrome.storage.local.set({ [STORAGE_KEYS.CONFIG]: state.config });
+          }
+        }
+        state.appliedMap = res[STORAGE_KEYS.APPLIED] || {};
+        state.companyMap = res[STORAGE_KEYS.COMPANY_MAP] || {};
+        state.hrMap = res[STORAGE_KEYS.HR_MAP] || {};
+        state.cacheMap = res[STORAGE_KEYS.CACHE_MAP] || {};
+        state.feishuQueue = Array.isArray(res[STORAGE_KEYS.FEISHU_QUEUE]) ? res[STORAGE_KEYS.FEISHU_QUEUE] : [];
+        state.feishuSyncedMap = res[STORAGE_KEYS.FEISHU_SYNCED] || {};
+        resolve();
+      });
     });
   }
 
@@ -1829,6 +1847,10 @@ interface aiFiltering {
     u.aiBaseUrl.value = c.aiBaseUrl || '';
     u.aiApiKey.value = c.aiApiKey || '';
     u.aiModel.value = c.aiModel || '';
+    const matchedPreset = Object.entries(AI_PRESETS).find(
+      ([, p]) => p.baseUrl.replace(/\/+$/, '') === String(c.aiBaseUrl || '').trim().replace(/\/+$/, '')
+    );
+    u.aiPreset.value = matchedPreset ? matchedPreset[0] : '';
     u.aiFilterEnable.checked = Boolean(c.aiFiltering?.enable);
     u.aiFilterScore.value = c.aiFiltering?.score ?? 10;
     u.aiFilterPromptSys.value = c.aiFiltering?.prompt?.find((p) => p.role === 'system')?.content || '';
@@ -1962,7 +1984,7 @@ interface aiFiltering {
           <div class="yp-header-left">
             <span class="yp-logo-dot" id="yp-logo-dot"></span>
             <span class="yp-title">鱼泡AI求职助手</span>
-            <span class="yp-badge-ver">v2.1</span>
+            <span class="yp-badge-ver">v2.1.1</span>
           </div>
           <div class="yp-header-actions">
             <button class="yp-icon-btn" id="yp-collapse-btn" title="收起为悬浮球">—</button>
@@ -2158,8 +2180,9 @@ interface aiFiltering {
               <input class="yp-input" type="password" id="yp-ai-api-key" placeholder="sk-..." />
             </div>
 
-            <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;">
-              <button class="yp-btn yp-btn-ghost" id="yp-ai-test-btn">测试 AI 连通性</button>
+            <div style="display:flex;align-items:center;gap:6px;margin-bottom:10px;flex-wrap:wrap;">
+              <button type="button" class="yp-btn yp-btn-primary" id="yp-ai-save-btn" style="height:28px;font-size:12px;flex:none;padding:0 12px;">保存 AI 配置</button>
+              <button type="button" class="yp-btn yp-btn-ghost" id="yp-ai-test-btn">测试 AI 连通性</button>
               <span id="yp-ai-test-status" style="font-size:11.5px;color:#64748b;"></span>
             </div>
 
@@ -2336,6 +2359,7 @@ interface aiFiltering {
       aiModel: $('yp-ai-model'),
       aiBaseUrl: $('yp-ai-base-url'),
       aiApiKey: $('yp-ai-api-key'),
+      aiSaveBtn: $('yp-ai-save-btn'),
       aiTestBtn: $('yp-ai-test-btn'),
       aiTestStatus: $('yp-ai-test-status'),
       aiFilterEnable: $('yp-ai-filter-enable'),
@@ -2581,6 +2605,14 @@ interface aiFiltering {
       }
     });
 
+    state.ui.aiSaveBtn.addEventListener('click', () => {
+      readConfigFromUI();
+      saveConfig();
+      state.ui.aiTestStatus.style.color = '#059669';
+      state.ui.aiTestStatus.textContent = 'AI 配置已保存！';
+      addLog('info', `已保存 AI 配置（模型：${state.config.aiModel || '未填'}）`);
+    });
+
     state.ui.aiTestBtn.addEventListener('click', () => {
       readConfigFromUI();
       saveConfig();
@@ -2607,10 +2639,20 @@ interface aiFiltering {
       );
     });
 
-    // 所有输入变更实时保存
+    // 所有输入变更实时保存（同时监听 input 防抖 + change 立即保存，防止粘贴后未失焦直接刷新丢失）
+    let inputSaveTimer = null;
+    const scheduleAutoSave = () => {
+      clearTimeout(inputSaveTimer);
+      inputSaveTimer = setTimeout(() => {
+        readConfigFromUI();
+        saveConfig();
+      }, 260);
+    };
     root.querySelectorAll('input, select, textarea').forEach((el) => {
       if (el.id === 'yp-json-box' || el.id === 'yp-area-preset' || el.id === 'yp-ai-preset') return;
+      el.addEventListener('input', scheduleAutoSave);
       el.addEventListener('change', () => {
+        clearTimeout(inputSaveTimer);
         readConfigFromUI();
         saveConfig();
       });
