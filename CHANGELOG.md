@@ -1,5 +1,8 @@
 # Changelog
 
+## v2.1.6 (2026-12-08)
+- 适配智谱 `glm-5.3-flash` 等 GLM-5 系列模型：当 `thinking: { type: "disabled" }` 返回 400 时自动降级为 `reasoning_effort: "low"` 再降级为标准请求，并更新 Coding Plan 默认模型为 `glm-5.3-flash`。
+
 ## v2.1.5 (2026-12-08)
 - 彻底修复 Chrome Manifest V3 后台 Service Worker 30 秒休眠导致长延迟 AI 请求永久卡死的问题：改为 `chrome.runtime.connect` 长连接端口 + 8 秒心跳保活（超时放宽至 120 秒）。
 - 日志和卡片角标实时展示 AI 请求开始与等待耗时，点击「停止」可立即中断正在进行的 AI 请求。

@@ -50,14 +50,16 @@ async function callOpenAICompatible({ baseUrl, apiKey, model, messages, temperat
   }
 
   const isZhipu = /bigmodel\.cn/i.test(endpoint);
-  const sendRequest = async (withThinkingDisabled) => {
+  const sendRequest = async (mode) => {
     const body = {
       model: String(model).trim(),
       messages,
       temperature
     };
-    if (withThinkingDisabled) {
+    if (mode === 'disable_thinking') {
       body.thinking = { type: 'disabled' };
+    } else if (mode === 'low_effort') {
+      body.reasoning_effort = 'low';
     }
     const controller = new AbortController();
     const onExternalAbort = () => controller.abort('USER_CANCELLED');
@@ -80,7 +82,7 @@ async function callOpenAICompatible({ baseUrl, apiKey, model, messages, temperat
         if (controller.signal.reason === 'USER_CANCELLED') {
           throw new Error('任务已手动停止，请求已取消');
         }
-        throw new Error('AI 请求超时（超过 120 秒无响应，建议换更快模型如 glm-4.5-air / glm-4-flash 或检查模型名/Key）');
+        throw new Error('AI 请求超时（超过 120 秒无响应，建议换更快模型或检查模型名/Key）');
       }
       throw err;
     } finally {
@@ -89,10 +91,13 @@ async function callOpenAICompatible({ baseUrl, apiKey, model, messages, temperat
     }
   };
 
-  let res = await sendRequest(Boolean(isZhipu && disableThinking));
-  // 若该模型不支持关闭思考（返回 400），自动去掉 thinking 字段无缝重试
+  let res = await sendRequest(isZhipu && disableThinking ? 'disable_thinking' : 'plain');
+  // 若该模型不支持 thinking.disabled（返回 400），自动依次降级为 reasoning_effort=low -> 纯请求
   if (!res.ok && res.status === 400 && isZhipu && disableThinking) {
-    res = await sendRequest(false);
+    res = await sendRequest('low_effort');
+  }
+  if (!res.ok && res.status === 400 && isZhipu && disableThinking) {
+    res = await sendRequest('plain');
   }
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}: ${res.text.slice(0, 180)}`);

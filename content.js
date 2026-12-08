@@ -199,7 +199,7 @@ interface aiFiltering {
   };
 
   const AI_PRESETS = {
-    zhipu_coding: { baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4', model: 'glm-4.5-air' },
+    zhipu_coding: { baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4', model: 'glm-5.3-flash' },
     zhipu: { baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash' },
     deepseek: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
     siliconflow: { baseUrl: 'https://api.siliconflow.cn/v1', model: 'Qwen/Qwen2.5-72B-Instruct' },
