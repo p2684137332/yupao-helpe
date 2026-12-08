@@ -577,6 +577,265 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === 'MAIN_WORLD_SEND_GREETING') {
+    const tabId = sender?.tab?.id;
+    if (!tabId) {
+      sendResponse({ ok: false, detail: '无法获取当前标签页 ID' });
+      return true;
+    }
+    chrome.scripting
+      .executeScript({
+        target: { tabId, allFrames: true },
+        world: 'MAIN',
+        args: [String(msg.text || '')],
+        func: async (text) => {
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          const isVis = (el) => {
+            if (!el) return false;
+            const s = getComputedStyle(el);
+            const r = el.getBoundingClientRect();
+            return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+          };
+
+          const editor = document.querySelector('div.fb-editor[data-fish-editor="true"][contenteditable="true"]');
+          const sendBtn = document.querySelector('.fb-chat-footer button.btn-send');
+          if (!editor || !sendBtn || !isVis(editor)) {
+            return { found: false };
+          }
+
+          const readCount = () => {
+            const footer = sendBtn.closest('.fb-chat-footer') || sendBtn.parentElement;
+            const m = (footer?.innerText || '').match(/(\d+)\s*\/\s*300/);
+            return m ? Number(m[1]) : -1;
+          };
+
+          const focusEnd = () => {
+            editor.focus();
+            const p = editor.querySelector('p[data-fish-node="element"]') || editor;
+            const sel = window.getSelection();
+            const range = document.createRange();
+            range.selectNodeContents(p);
+            range.collapse(false);
+            sel?.removeAllRanges();
+            sel?.addRange(range);
+          };
+
+          const clearAll = async () => {
+            editor.focus();
+            const sel = window.getSelection();
+            const range = document.createRange();
+            range.selectNodeContents(editor);
+            sel?.removeAllRanges();
+            sel?.addRange(range);
+            document.execCommand('delete', false, null);
+            await sleep(80);
+          };
+
+          const prevMsgCount = document.querySelectorAll('.chat-record-body .msg-wrap').length;
+          let methodUsed = '';
+
+          // 通道 A：沿 React Fiber 查找 FishEditor / Slate 编辑器实例（带 insertText 方法）直接调用
+          try {
+            const fiberKey = Object.keys(editor).find((k) => k.startsWith('__reactFiber$'));
+            let cur = fiberKey ? editor[fiberKey] : null;
+            let slateEditor = null;
+            for (let depth = 0; cur && depth < 25; depth++, cur = cur.return) {
+              const p = cur.memoizedProps || {};
+              const s = cur.memoizedState;
+              const candidates = [p.editor, p.fishEditor, p.value?.editor, cur.stateNode?.editor];
+              if (s && typeof s === 'object') {
+                let st = s;
+                for (let j = 0; st && j < 10; j++, st = st.next) {
+                  if (st.memoizedState && typeof st.memoizedState === 'object') {
+                    candidates.push(st.memoizedState, st.memoizedState.current, st.memoizedState.editor);
+                  }
+                }
+              }
+              slateEditor = candidates.find(
+                (c) => c && typeof c === 'object' && typeof c.insertText === 'function'
+              );
+              if (slateEditor) break;
+            }
+            if (slateEditor) {
+              focusEnd();
+              slateEditor.insertText(text);
+              await sleep(280);
+              if (readCount() > 0) methodUsed = 'fiber.insertText';
+            }
+          } catch (_) {}
+
+          // 通道 B：MAIN world 原生 ClipboardEvent('paste')（不被隔离世界剥离 clipboardData）
+          if (readCount() <= 0) {
+            try {
+              await clearAll();
+              focusEnd();
+              const dt = new DataTransfer();
+              dt.setData('text/plain', text);
+              const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+              editor.dispatchEvent(ev);
+              // 若 React 绑了 onPaste 但未响应原生事件，尝试直接调用 React props.onPaste
+              if (readCount() <= 0) {
+                const propsKey = Object.keys(editor).find((k) => k.startsWith('__reactProps$'));
+                const rProps = propsKey ? editor[propsKey] : null;
+                if (typeof rProps?.onPaste === 'function') {
+                  rProps.onPaste({
+                    clipboardData: dt,
+                    preventDefault() {},
+                    stopPropagation() {},
+                    target: editor,
+                    currentTarget: editor
+                  });
+                }
+              }
+              await sleep(320);
+              if (readCount() > 0) methodUsed = 'main.paste';
+            } catch (_) {}
+          }
+
+          // 通道 C：MAIN world InputEvent('beforeinput', insertFromPaste / insertText)
+          if (readCount() <= 0) {
+            for (const inputType of ['insertFromPaste', 'insertText']) {
+              try {
+                await clearAll();
+                focusEnd();
+                const dt = new DataTransfer();
+                dt.setData('text/plain', text);
+                editor.dispatchEvent(
+                  new InputEvent('beforeinput', {
+                    bubbles: true,
+                    cancelable: true,
+                    inputType,
+                    data: text,
+                    dataTransfer: dt
+                  })
+                );
+                await sleep(280);
+                if (readCount() > 0) {
+                  methodUsed = `main.${inputType}`;
+                  break;
+                }
+              } catch (_) {}
+            }
+          }
+
+          // 通道 D：兜底 execCommand + input
+          if (readCount() <= 0) {
+            await clearAll();
+            focusEnd();
+            document.execCommand('insertText', false, text);
+            editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+            await sleep(260);
+            if (readCount() > 0) methodUsed = 'main.execCommand';
+          }
+
+          const countAfterInput = readCount();
+          if (countAfterInput === 0) {
+            return {
+              found: true,
+              ok: false,
+              detail: `主世界注入后字数仍为 0/300 (btnDisabled=${Boolean(sendBtn.disabled)}, textLen=${(editor.innerText || '').trim().length})`
+            };
+          }
+
+          // 点击发送按钮（优先原生 click + React onClick，未清空再用 Enter 兜底）
+          sendBtn.click();
+          await sleep(650);
+          if (readCount() > 0) {
+            const propsKey = Object.keys(sendBtn).find((k) => k.startsWith('__reactProps$'));
+            if (propsKey && typeof sendBtn[propsKey]?.onClick === 'function') {
+              sendBtn[propsKey].onClick({ preventDefault() {}, stopPropagation() {}, target: sendBtn, currentTarget: sendBtn });
+              await sleep(650);
+            }
+          }
+          if (readCount() > 0) {
+            editor.focus();
+            editor.dispatchEvent(
+              new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true })
+            );
+            await sleep(650);
+          }
+
+          const countAfterSend = readCount();
+          const nowMsgCount = document.querySelectorAll('.chat-record-body .msg-wrap').length;
+          if (nowMsgCount > prevMsgCount || countAfterSend === 0) {
+            return {
+              found: true,
+              ok: true,
+              detail: `AI 定制招呼语已确认发送 (${methodUsed || 'direct'}, 字数:${countAfterInput})`
+            };
+          }
+          return {
+            found: true,
+            ok: false,
+            detail: `已写入(${countAfterInput}字)并点击发送，但输入框未清空(剩余${countAfterSend}字)`
+          };
+        }
+      })
+      .then((results) => {
+        const hit = (results || []).map((r) => r.result).find((r) => r && r.found);
+        if (!hit) {
+          sendResponse({ ok: false, found: false, detail: '所有页面框架中均未找到可见的鱼泡聊天输入框' });
+        } else {
+          sendResponse(hit);
+        }
+      })
+      .catch((err) => sendResponse({ ok: false, detail: `主世界脚本执行失败：${err?.message || String(err)}` }));
+    return true;
+  }
+
+  if (msg.type === 'MAIN_WORLD_CLOSE_DRAWER') {
+    const tabId = sender?.tab?.id;
+    if (!tabId) {
+      sendResponse({ ok: false });
+      return true;
+    }
+    chrome.scripting
+      .executeScript({
+        target: { tabId },
+        world: 'MAIN',
+        func: () => {
+          const isVis = (el) => {
+            if (!el) return false;
+            const s = getComputedStyle(el);
+            const r = el.getBoundingClientRect();
+            return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+          };
+          // 1. 优先找顶部写着「消息」的抽屉标题栏，点它最左侧的 > 关闭按钮
+          const headers = Array.from(document.querySelectorAll('div, header')).filter((el) => {
+            if (!isVis(el)) return false;
+            const r = el.getBoundingClientRect();
+            const txt = (el.textContent || '').trim();
+            return txt === '消息' && r.top < 120 && r.left > window.innerWidth * 0.25 && r.height <= 68;
+          });
+          for (const h of headers) {
+            const bar = h.parentElement;
+            if (!bar) continue;
+            const bRect = bar.getBoundingClientRect();
+            const closeBtn = Array.from(bar.querySelectorAll('button, span, i, svg, div')).find((el) => {
+              if (el === h || el.contains(h) || !isVis(el)) return false;
+              const r = el.getBoundingClientRect();
+              return r.width >= 6 && r.width <= 54 && r.height >= 6 && r.height <= 54 && r.left - bRect.left < 60;
+            });
+            if (closeBtn) {
+              closeBtn.click();
+              return { closed: true, by: 'drawer-header-arrow' };
+            }
+          }
+          // 2. 兜底：点击覆盖左侧的半透明遮罩
+          const mask = document.querySelector('.ant-drawer-mask, [class*="mask"]');
+          if (mask && isVis(mask)) {
+            mask.click();
+            return { closed: true, by: 'mask' };
+          }
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+          return { closed: false, by: 'escape' };
+        }
+      })
+      .then((res) => sendResponse({ ok: true, ...(res?.[0]?.result || {}) }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+
   if (msg.type === 'SET_PENDING_CHAT') {
     const task = {
       jobId: msg.jobId || '',

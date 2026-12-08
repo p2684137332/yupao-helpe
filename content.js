@@ -1348,44 +1348,32 @@ interface aiFiltering {
     return { ok: false, detail: '已点击发送但未检测到消息上屏，请检查聊天窗口' };
   }
 
-  // 自动关闭鱼泡页面右侧滑出的「消息」抽屉（点击左上角 > 关闭按钮）
-  async function closeInlineChatDrawerIfOpen() {
-    const editor = document.querySelector('div.fb-editor[data-fish-editor="true"]');
-    if (!editor || !isVisible(editor) || isChatPage()) return;
-
-    // 向上查找覆盖在页面右侧的抽屉外层容器
-    let drawer = editor.parentElement;
-    while (drawer && drawer !== document.body) {
-      const rect = drawer.getBoundingClientRect();
-      if (rect.width > 500 && rect.height > 400 && (drawer.innerText || '').includes('消息')) {
-        break;
+  // 通过后台 chrome.scripting (MAIN world + allFrames) 穿透 iframe 与隔离世界写入并发送 AI 招呼语
+  async function sendGreetingViaMainWorld(text) {
+    if (isInvalidAiGreeting(text)) {
+      return { ok: false, detail: '检测到简历仍为占位符或AI拒答内容，已拦截未发送！请先在「记录」页导入你的真实简历配置' };
+    }
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const resp = await new Promise((resolve) => {
+        chrome.runtime.sendMessage({ type: 'MAIN_WORLD_SEND_GREETING', text }, (r) => {
+          if (chrome.runtime.lastError) resolve({ ok: false, detail: chrome.runtime.lastError.message });
+          else resolve(r || { ok: false, detail: '后台无响应' });
+        });
+      });
+      if (resp.found !== false) {
+        return resp;
       }
-      drawer = drawer.parentElement;
+      await sleep(350);
     }
-    if (!drawer || drawer === document.body) return;
+    return { ok: false, found: false, detail: '等待 3 秒仍未检测到页内消息抽屉输入框' };
+  }
 
-    const dRect = drawer.getBoundingClientRect();
-    // 查找抽屉左上角 80x70 范围内的关闭箭头/图标按钮（图中的 >）
-    const candidates = Array.from(drawer.querySelectorAll('button, svg, i, span, div')).filter((el) => {
-      if (!isVisible(el)) return false;
-      const r = el.getBoundingClientRect();
-      return (
-        r.width >= 8 &&
-        r.width <= 52 &&
-        r.height >= 8 &&
-        r.height <= 52 &&
-        r.left - dRect.left < 70 &&
-        r.top - dRect.top < 64
-      );
+  async function closeInlineChatDrawerIfOpen() {
+    if (isChatPage()) return;
+    await new Promise((resolve) => {
+      chrome.runtime.sendMessage({ type: 'MAIN_WORLD_CLOSE_DRAWER' }, () => resolve());
     });
-    if (candidates.length > 0) {
-      candidates[0].click();
-      await sleep(450);
-      return;
-    }
-    // 兜底：尝试触发 Escape 关闭抽屉
-    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
-    await sleep(350);
+    await sleep(450);
   }
 
   function waitForChatTaskCallback(timeoutMs) {
@@ -1477,22 +1465,14 @@ interface aiFiltering {
         }
 
         if (finalGreeting) {
-          // 等待页内聊天抽屉滑出（最多等 2.5 秒）
-          let inlineEditor = null;
-          for (let i = 0; i < 10; i++) {
-            const el = document.querySelector('div.fb-editor[data-fish-editor="true"]');
-            if (el && isVisible(el)) {
-              inlineEditor = el;
-              break;
-            }
-            await sleep(250);
-          }
-          if (inlineEditor) {
-            const sendRes = await typeAndSendInFishEditor(finalGreeting);
+          // 优先通过 MAIN world + allFrames 穿透页内消息抽屉（兼容直接 DOM 与 iframe 嵌套）
+          const sendRes = await sendGreetingViaMainWorld(finalGreeting);
+          if (sendRes.found !== false) {
             chrome.runtime.sendMessage({ type: 'CLEAR_PENDING_CHAT' });
             addLog(sendRes.ok ? 'success' : 'warn', `消息抽屉：${sendRes.detail}`);
             await closeInlineChatDrawerIfOpen();
           } else {
+            // 若是新开了 /chat/ 标签页，等待新标签页回调
             await waitForChatTaskCallback(6500);
           }
         } else {
@@ -1921,7 +1901,7 @@ interface aiFiltering {
       }
 
       await sleep(500);
-      const sendRes = await typeAndSendInFishEditor(task.greeting);
+      const sendRes = await sendGreetingViaMainWorld(task.greeting);
       banner.textContent = sendRes.ok ? '鱼泡AI求职助手：AI 招呼语发送成功！' : `鱼泡AI求职助手：${sendRes.detail}`;
       chrome.runtime.sendMessage({ type: 'CHAT_GREETING_DONE', ok: sendRes.ok, detail: sendRes.detail });
       setTimeout(() => banner.remove(), 2500);
